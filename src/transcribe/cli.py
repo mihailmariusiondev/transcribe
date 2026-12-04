@@ -1,0 +1,2136 @@
+"""Transcribe local media through a provider chain and extract digital PDFs locally."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+import email.utils
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import shlex
+import shutil
+import socket
+import sys
+import tempfile
+import time
+from typing import TYPE_CHECKING, Annotated, Any
+import urllib.error
+import urllib.request
+from zoneinfo import ZoneInfo
+
+import pymupdf
+from rich.console import Console
+import typer
+
+from transcribe import budget, groq_keys, paths
+from transcribe.durable import atomic_text_write, exclusive_file_lock
+from transcribe.logging_config import setup_logging
+from transcribe.paths import CACHE_DIR, CONFIG_FILE, DATA_DIR, SECRETS_FILE
+from transcribe.response import violations
+from transcribe.runtime import (
+    SECRET_NAMES,
+    child_environment,
+    gemini_key_names,
+    groq_key_names,
+    load_secrets_file,
+    optional_decimal,
+    optional_text,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from openai import AsyncOpenAI
+
+log = setup_logging("transcribe")
+out = Console()
+err = Console(stderr=True)
+
+PROVIDER_GROQ = "groq"
+PROVIDER_CF = "cloudflare"
+PROVIDER_LOCAL = "local"
+PROVIDER_GEMINI = "gemini"
+PROVIDER_PDF = "pymupdf"
+GROQ_DEFAULT_MODEL = "whisper-large-v3-turbo"
+CF_DEFAULT_MODEL = "@cf/openai/whisper-large-v3-turbo"
+GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_PROVIDERS = f"{PROVIDER_CF},{PROVIDER_LOCAL}"
+_PROVIDER_SECRETS = {PROVIDER_CF: ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID")}  # Groq: groq_key_names(), Gemini: gemini_key_names()
+_KEY_BLOCKS = ("rate_limited", "auth", "challenge")  # a Groq answer about this key only: rotate to the next one
+_CF_API_ROOT = "https://api.cloudflare.com/client/v4"
+_CF_FREE_ALLOWANCE_EXHAUSTED = 3036  # Cloudflare error code: the daily free neurons are used up
+# Gemini: audio input https://ai.google.dev/gemini-api/docs/audio.md.txt (inline up to 20 MB per request), limits per project and RPD reset at
+# midnight Pacific https://ai.google.dev/gemini-api/docs/rate-limits.md.txt, retry on 408/429/5xx https://ai.google.dev/gemini-api/docs/troubleshooting.md.txt
+_GEMINI_ROOT = "https://generativelanguage.googleapis.com"
+_GEMINI_INLINE_MAX = 14 * 1024 * 1024  # base64 adds a third and the whole request may not pass 20 MB
+_GEMINI_PIECE_SECONDS = 600  # the longest the model followed to the end in the measurements
+_GEMINI_MIN_PIECE_SECONDS = 30  # a shorter last piece joins the one before
+_GEMINI_CONCURRENCY = 4
+_GEMINI_GAP_S = 4.0  # between two requests of one key (the free tier allows about 15 a minute)
+_GEMINI_WAITS = (30, 120)  # backoff before the second and third try of a piece
+_GEMINI_MAX_COOL_WAIT = 180  # a longer cool-down of every key hands the piece to the next provider
+_GEMINI_AUDIO = {  # ffprobe codec name -> (suffix of the stream-copied piece, MIME); any other codec would need a re-encode
+    "aac": (".aac", "audio/aac"), "mp3": (".mp3", "audio/mpeg"), "opus": (".ogg", "audio/ogg"), "vorbis": (".ogg", "audio/ogg"),
+    "flac": (".flac", "audio/flac"), "pcm_s16le": (".wav", "audio/wav"), "pcm_s24le": (".wav", "audio/wav"),
+}
+_gemini_next: dict[str, float] = {}  # key name -> monotonic time of its next free request slot
+_STAMP = re.compile(r"\[\s*(?:(\d{1,2}):)?(\d{1,3}):([0-5]\d)\s*\]")  # [mm:ss] or [h:mm:ss], also spaced; seconds 00-59 so a garbled [19:17:76] is not one
+_NON_SPEECH = re.compile(  # the tags the model writes for what is not speech: [MUSIC], [NOISE], <noise>, (risas)...
+    r"\[[A-Z][A-Z _-]*\]|(?i:[\[<(]\s*(?:music|musica|música|noise|silence|laughter|laughs|applause|inaudible|crosstalk|ruido|risas|silencio|ininteligible|zgomot|muzică|muzica|râsete)\s*[\]>)])"
+)
+_GEMINI_PROMPT = (
+    "Transcribe this entire recording verbatim, from the first second to the last, in the original language(s) as spoken. "
+    "Start a new line at least every 30 seconds with a timestamp [mm:ss]. Do not skip, summarize or translate anything; continue until the audio ends."
+)
+_STT_WINDOW_SECONDS = 180  # bound Worker request latency and local PCM/model memory
+AUDIO_EXTENSIONS = frozenset(
+    {".mp3", ".m4a", ".wav", ".ogg", ".opus", ".oga", ".flac", ".aac", ".wma", ".amr", ".mpga"}
+)
+VIDEO_EXTENSIONS = frozenset(
+    {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".wmv", ".m4v", ".mpeg", ".mpg", ".3gp"}
+)
+MEDIA_EXTENSIONS = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
+PDF_EXTENSIONS = frozenset({".pdf"})
+_PDF_MAGIC = b"%PDF-"
+_PDF_MAX_JUNK_RATIO = 0.15
+_PDF_REPLACEMENT_CHAR = "�"
+_PDF_ALLOWED_CONTROLS = "\n\r\t"
+TRANSCRIBABLE_EXTENSIONS = MEDIA_EXTENSIONS | PDF_EXTENSIONS
+
+_SILENCE_END = re.compile(r"silence_end:\s*([0-9.]+)")
+_SILENCE_DUR = re.compile(r"silence_duration:\s*([0-9.]+)")
+_GROQ_API_ROOT = "https://api.groq.com/openai/v1"
+_groq_clients: dict[str, AsyncOpenAI] = {}  # by key env-var name
+EXIT_CODES = {
+    "0": "ok (or dry run / doctor clean)",
+    "1": "local failure: a file failed locally, a dry-run file could not be planned, or doctor found a problem",
+    "2": "usage: bad arguments, missing input path, nothing transcribable",
+    "3": "auth: the provider (Groq or Cloudflare) answered 401/403 (key missing, invalid or not allowed)",
+    "4": "upstream: drift, the provider rejected the request, unavailable (connect failed, nothing sent, retryable), or write_unverified (timeout/network/5xx after the upload was sent: it may have been billed; never retried)",
+    "5": "blocked: provider 429, challenge, every Groq key cooling or exhausted Cloudflare budget; retryable false",
+}
+
+_MIME_BY_EXTENSION = {
+    ".pdf": "application/pdf",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+    ".wma": "audio/x-ms-wma",
+    ".amr": "audio/amr",
+    ".mpga": "audio/mpeg",
+    ".mp4": "video/mp4",
+    ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime",
+    ".avi": "video/x-msvideo",
+    ".webm": "video/webm",
+    ".flv": "video/x-flv",
+    ".wmv": "video/x-ms-wmv",
+    ".m4v": "video/mp4",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
+    ".3gp": "video/3gpp",
+}
+
+_TRANSCRIBE_ERRORS: tuple[type[BaseException], ...] = (
+    RuntimeError,
+    TimeoutError,
+    ValueError,
+    OSError,
+)
+
+_OK = "ok"
+_SKIPPED = "skipped"
+_LOCKED = "locked"
+_ERROR = "error"
+
+app = typer.Typer(
+    name="transcribe",
+    help="Audio/video/PDF → text (Cloudflare Workers AI, local engine fallback; local PDF extraction).",
+    context_settings={"help_option_names": ["-h", "--help"]},
+    add_completion=False,
+    rich_markup_mode="rich",
+)
+
+
+def _load_secrets() -> None:
+    if SECRETS_FILE:
+        load_secrets_file(SECRETS_FILE, names=tuple(dict.fromkeys((*SECRET_NAMES, *groq_key_names(), *gemini_key_names()))))
+
+
+def _get_groq_client(name: str) -> AsyncOpenAI:
+    from openai import AsyncOpenAI  # noqa: PLC0415 - construct only when Groq is used
+
+    if name not in _groq_clients:
+        _load_secrets()
+        _groq_clients[name] = AsyncOpenAI(
+            base_url=_GROQ_API_ROOT,
+            api_key=os.environ[name].strip(),
+            timeout=120.0,
+            max_retries=0,  # a replay would upload (and bill) the same audio again
+        )
+    return _groq_clients[name]
+
+
+async def _prepare_groq_audio(file_path: str | Path) -> tuple[str, bytes, str]:
+    file_path = Path(file_path)
+    if not file_path.exists():
+        message = f"Audio file not found: {file_path}"
+        raise FileNotFoundError(message)
+    metadata = await asyncio.to_thread(file_path.stat)
+    log.info("Transcribing audio: %s (%.1f KB)", file_path.name, metadata.st_size / 1024)
+    return file_path.name, file_path.read_bytes(), "audio/flac"
+
+
+async def _groq_transcribe_audio(
+    file_path: str | Path,
+    language: str | None = None,
+    model: str = GROQ_DEFAULT_MODEL,
+    *,
+    prompt: str | None = None,
+    timestamps: bool = False,
+) -> str:
+    from openai import APIError  # noqa: PLC0415 - import only when Groq is selected
+
+    file_arg = await _prepare_groq_audio(file_path)
+    fields = _groq_fields(model, language, prompt, timestamps=timestamps)
+    # Chosen after preparing the chunk, so a block another chunk hit meanwhile is seen before any upload.
+    names = groq_keys.usable()
+    if not names:
+        row = min((r for r in groq_keys.status() if r["present"]), key=lambda r: r["seconds_left"], default=None)
+        if row is None:
+            message = f"no Groq key is set: put the names of the keys in TRANSCRIBE_GROQ_KEYS ({', '.join(groq_key_names())})"
+            raise RuntimeError(message)
+        refused = row["reason"] == "refused"
+        message = f"every Groq key is cooling ({row['reason']}), next in {row['seconds_left']} s; nothing sent"
+        raise ProviderError(message, 3 if refused else 5, "auth" if refused else "rate_limited", billed=False)
+    for name in names:
+        try:
+            transcription = await _get_groq_client(name).audio.transcriptions.create(file=file_arg, **fields)
+            break
+        except APIError as exc:
+            error = _provider_error(exc, name)
+            if error.kind not in _KEY_BLOCKS:
+                raise error from exc
+            log.warning("Groq key %s: %s; trying the next key", name, error.kind)
+    else:
+        raise error  # every key answered 401/403/429/challenge: the last one's error
+    if timestamps:
+        return _segments_tsv(transcription)
+    if isinstance(transcription, str):
+        transcription = {"text": transcription}
+    text = _checked_response("transcribe", transcription, billed=True)["text"]
+    log.info("Transcription complete: %s chars", len(text))
+    return text
+
+
+def _groq_fields(model: str, language: str | None, prompt: str | None, *, timestamps: bool) -> dict[str, Any]:
+    fields = {"model": model, "response_format": "verbose_json" if timestamps else "text"}
+    if language:
+        fields["language"] = language
+    if prompt:
+        fields["prompt"] = prompt
+    return fields
+
+
+def _gemini_http(method: str, url: str, headers: dict[str, str], data: bytes | None = None) -> tuple[int, dict[str, str], dict[str, Any]]:
+    """One Gemini request; returns status, lower-cased headers and the JSON body ({} when there is none)."""
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)  # noqa: S310 -- fixed https root
+    try:
+        with urllib.request.urlopen(request, timeout=300) as reply:  # noqa: S310 -- fixed https root  # nosemgrep: dynamic-urllib-use-detected
+            status, got, raw = reply.status, reply.headers, reply.read()
+    except urllib.error.HTTPError as exc:
+        status, got, raw = exc.code, exc.headers, exc.read()
+    try:
+        body = json.loads(raw) if raw else {}
+    except ValueError:
+        body = {}
+    return status, {k.lower(): v for k, v in got.items()}, body if isinstance(body, dict) else {}
+
+
+def _gemini_cool_seconds(body: dict[str, Any], headers: dict[str, str]) -> int:
+    """How long a 429 keeps its key out: until midnight Pacific (+5 min) for a daily quota, else the retryDelay, else Retry-After, else 60 s."""
+    if "PerDay" in json.dumps(body):  # requests per day reset at midnight Pacific: https://ai.google.dev/gemini-api/docs/rate-limits.md.txt
+        now = datetime.now(ZoneInfo("America/Los_Angeles"))  # shortcut: needs the host's tz database (Linux has it), loaded here so a host without it only loses this branch
+        return math.ceil((now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() - now.timestamp()) + 300
+    failure = body.get("error") if isinstance(body.get("error"), dict) else {}
+    for detail in failure.get("details") or []:
+        with contextlib.suppress(AttributeError, ValueError):
+            return math.ceil(float(detail["retryDelay"].removesuffix("s"))) + 1
+    return _retry_after(headers, 60) + 1
+
+
+def _gemini_error(status: int, body: dict[str, Any], headers: dict[str, str] | None = None) -> ProviderError:
+    failure = body.get("error") if isinstance(body.get("error"), dict) else {}
+    detail = _redact(str(failure.get("message") or "no detail"))
+    if status in (401, 403) or "API_KEY_INVALID" in json.dumps(failure):  # an invalid key answers 400
+        return ProviderError(f"Gemini refused the key (HTTP {status}): {detail}", 3, "auth", billed=False)
+    if status == 429 or failure.get("status") == "RESOURCE_EXHAUSTED":  # noqa: PLR2004
+        return ProviderError(f"Gemini quota exhausted (HTTP {status}): {detail}", 5, "rate_limited", billed=False, wait=_gemini_cool_seconds(body, headers or {}))
+    if status >= 500 or status == 408:  # noqa: PLR2004
+        return ProviderError(f"Gemini answered HTTP {status}: {detail}", 4, "write_unverified", billed=None)
+    return ProviderError(f"Gemini rejected the request (HTTP {status}): {detail}", 4, "rejected", billed=False)
+
+
+async def _gemini_call(key: str, url: str, data: bytes) -> dict[str, Any]:
+    try:
+        status, headers, body = await asyncio.to_thread(_gemini_http, "POST", url, {"x-goog-api-key": key, "Content-Type": "application/json"}, data)
+    except OSError as exc:
+        if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError)):
+            raise ProviderError(f"Gemini unreachable, nothing sent ({_redact(str(exc))})", 4, "unavailable", billed=False) from exc
+        raise ProviderError(f"request sent, answer lost ({_redact(str(exc))})", 4, "write_unverified", billed=None) from exc
+    if status != 200:  # noqa: PLR2004
+        raise _gemini_error(status, body, headers)
+    return body
+
+
+def _stamp_seconds(match: re.Match[str]) -> int:
+    return int(match[1] or 0) * 3600 + int(match[2]) * 60 + int(match[3])
+
+
+def _gemini_problem(text: str, finish: str | None, seconds: float) -> str | None:
+    """Why ``text`` cannot be trusted as the transcript of ``seconds`` of audio, None when it can (rules of the Grabador app, measured 02/12/2026)."""
+    if finish != "STOP":
+        return f"finishReason {finish}"
+    if not text.strip():
+        return "empty"
+    stamps = [_stamp_seconds(m) for m in _STAMP.finditer(text)]
+    # an early last stamp is accepted: calls often end in a long quiet tail, and the next provider (Whisper) hallucinates on exactly that audio
+    if seconds > 90 and not stamps:  # noqa: PLR2004
+        return f"no stamps in {seconds:.0f} s"
+    if stamps and max(stamps) > seconds + 60:
+        return f"stamp {max(stamps)} s past the end of {seconds:.0f} s"
+    lines = [t for line in text.splitlines() if (t := "".join(c for c in _STAMP.sub("", line).lower() if c.isalnum() or c == " ").strip())]
+    long = [line for line in lines if len(line.split()) > 4]  # noqa: PLR2004
+    # three times is a hold message or a menu said by a real call; four in a row, or four times and over 30 % of all lines, is a loop
+    for i in range(len(long) - 3):
+        if long[i] == long[i + 1] == long[i + 2] == long[i + 3]:
+            return f"line repeated: {long[i][:40]}"
+    for line in set(long):
+        if long.count(line) >= 4 and long.count(line) * 10 > len(lines) * 3:  # noqa: PLR2004
+            return f"line repeated: {line[:40]}"
+    return None
+
+
+def _gemini_text(body: dict[str, Any], seconds: float) -> str:
+    """The transcript of a generateContent reply (stamps and tags still in), or a ProviderError when the model blocked it or it fails _gemini_problem."""
+    candidates = body.get("candidates")
+    candidate = candidates[0] if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict) else None
+    if candidate is None:
+        block = (body.get("promptFeedback") or {}).get("blockReason")
+        if block:
+            raise ProviderError(f"Gemini blocked the audio ({block})", 4, "incomplete", billed=True)
+        raise ProviderError("transcribe: changed provider response field $.candidates", 4, "drift", billed=True)
+    parts = (candidate.get("content") or {}).get("parts") or []
+    text = "".join(p["text"] for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")).strip()
+    if problem := _gemini_problem(text, candidate.get("finishReason"), seconds):
+        raise ProviderError(f"Gemini answer discarded: {problem}", 4, "incomplete", billed=True)
+    return text
+
+
+def _gemini_output(text: str, seconds: float, *, timestamps: bool) -> str:
+    """Plain lines without stamps or non-speech tags, or (timestamps) ``start<TAB>end<TAB>text`` rows in seconds from the piece start; words are never touched."""
+    rows, now = [], 0
+    for line in _NON_SPEECH.sub("", text).splitlines():
+        found = _STAMP.search(line)
+        now = _stamp_seconds(found) if found else now
+        if words := " ".join(_STAMP.sub("", line).split()):
+            rows.append((now, words))
+    if not timestamps:
+        return "\n".join(words for _, words in rows)
+    ends = [start for start, _ in rows[1:]] + [seconds]
+    return "\n".join(f"{start:.3f}\t{max(end, start):.3f}\t{words}" for (start, words), end in zip(rows, ends, strict=True))
+
+
+def gemini_windows(duration: float) -> list[tuple[float, float]]:
+    """Consecutive pieces of at most 600 s (the longest the model followed to the end); a last piece under 30 s joins the one before."""
+    count = max(1, math.ceil(duration / _GEMINI_PIECE_SECONDS))
+    windows = [(i * _GEMINI_PIECE_SECONDS, min((i + 1) * _GEMINI_PIECE_SECONDS, duration)) for i in range(count)]
+    if count > 1 and windows[-1][1] - windows[-1][0] < _GEMINI_MIN_PIECE_SECONDS:
+        windows[-2:] = [(windows[-2][0], duration)]
+    return windows
+
+
+async def _gemini_codec(source: Path) -> tuple[str, str]:
+    """File suffix and MIME of the first audio stream cut as it is; a codec Gemini does not take is refused (the audio is never re-encoded)."""
+    command = ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "default=noprint_wrappers=1:nokey=1", str(source)]
+    codec = (await _run_ffmpeg(command, 30, "ffprobe"))[0].decode().strip()
+    if codec not in _GEMINI_AUDIO:
+        raise ProviderError(f"audio codec {codec!r} cannot be sent to Gemini without re-encoding; nothing sent", 4, "rejected", billed=False)
+    return _GEMINI_AUDIO[codec]
+
+
+async def _cut_copy(source: Path, start: float, end: float, suffix: str) -> Path:
+    """One piece of the first audio stream, stream-copied (no gain, filter, resample or re-encode)."""
+    descriptor, temporary = tempfile.mkstemp(suffix=suffix, prefix="piece_")
+    os.close(descriptor)
+    output = Path(temporary)
+    command = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", str(source), "-t", f"{end - start:.3f}", "-map", "0:a:0", "-vn", "-c:a", "copy", str(output)]
+    try:
+        await _run_ffmpeg(command, time_limit=300, label="piece cut")
+    except BaseException:
+        await asyncio.to_thread(output.unlink, missing_ok=True)
+        raise
+    return output
+
+
+async def _gemini_slot() -> str:
+    """Name of the usable key whose next request slot comes first, the slot reserved; a short cool-down of every key is waited out."""
+    while True:
+        live = [r for r in groq_keys.status("gemini") if r["present"] and r["reason"] != "refused"]
+        if not live:
+            raise ProviderError(f"no usable Gemini key: none set or all refused ({', '.join(gemini_key_names())}); nothing sent", 3, "auth", billed=False)
+        ready = [r["name"] for r in live if not r["cooling"]]
+        if ready:
+            name = min(ready, key=lambda n: _gemini_next.get(n, 0.0))
+            now = time.monotonic()
+            at = max(now, _gemini_next.get(name, 0.0))
+            _gemini_next[name] = at + _GEMINI_GAP_S  # shortcut: spacing is per process, a 429 rotates the key when two runs overlap
+            await asyncio.sleep(at - now)
+            return name
+        soon = min(r["seconds_left"] for r in live)
+        if soon > _GEMINI_MAX_COOL_WAIT:
+            raise ProviderError(f"every Gemini key is cooling, next in {soon} s; nothing sent", 5, "rate_limited", billed=False)
+        await asyncio.sleep(soon)
+
+
+async def _gemini_piece_text(source: Path, start: float, end: float, suffix: str, mime: str, options: TranscribeOptions) -> str:
+    """One piece through Gemini: stamped text. Retries (after 30 s, 2 min) a 5xx, network error or invalid answer; a 429 cools that key and rotates, a refused key is retired."""
+    piece = await _cut_copy(source, start, end, suffix)
+    try:
+        audio = await asyncio.to_thread(piece.read_bytes)
+    finally:
+        await asyncio.to_thread(piece.unlink, missing_ok=True)
+    if len(audio) > _GEMINI_INLINE_MAX:  # shortcut: no Files API, a lossless piece this big goes to the next provider
+        raise ProviderError(f"piece is {len(audio) // 2**20} MB, too large for an inline request; nothing sent", 4, "rejected", billed=False)
+    prompt = _GEMINI_PROMPT + (f" The language is {options.language}." if options.language else "") + (f" Names and terms that may appear: {options.prompt}." if options.prompt else "")
+    payload = json.dumps({
+        "contents": [{"parts": [{"inline_data": {"mime_type": mime, "data": base64.b64encode(audio).decode()}}, {"text": prompt}]}],
+        "generationConfig": {"temperature": 0, "maxOutputTokens": 65536},
+    }).encode()
+    url = f"{_GEMINI_ROOT}/v1beta/models/{_model_of(options)}:generateContent"
+    for wait in (0, *_GEMINI_WAITS):
+        if wait:
+            await asyncio.sleep(wait + random.random() * wait / 4)  # noqa: S311
+        while True:
+            name = await _gemini_slot()
+            try:
+                return _gemini_text(await _gemini_call(os.environ[name].strip(), url, payload), end - start)
+            except ProviderError as exc:
+                failure = exc
+                if exc.kind == "rate_limited":
+                    log.warning("Gemini key %s: quota, cooled %d s; trying the next key", name, groq_keys.cool(name, exc.wait or 60, "rate_limited", "gemini"))
+                elif exc.kind == "auth":
+                    log.warning("Gemini key %s refused: retired for a day", name)
+                    groq_keys.cool(name, 86400, "refused", "gemini")
+                elif exc.kind == "rejected":
+                    raise
+                else:
+                    log.warning("Gemini piece %.0f-%.0f s: %s", start, end, exc)
+                    break  # model-wide (503 "high demand", network, invalid answer): wait, ask again
+    raise failure
+
+
+async def _gemini_piece(  # noqa: PLR0913
+    source: Path, get_flac: Callable[[], Awaitable[Path]], window: tuple[float, float], label: str, codec: tuple[str, str],
+    options: TranscribeOptions, rest: tuple[str, ...], gate: asyncio.Semaphore,
+) -> tuple[str, str, str]:
+    """One piece: text on the whole recording's clock, provider and model. A piece Gemini fails goes down ``rest`` alone."""
+    start, end = window
+    async with gate:
+        try:
+            text, name, model = await _gemini_piece_text(source, start, end, *codec, options), PROVIDER_GEMINI, _model_of(options)
+            text = _gemini_output(text, end - start, timestamps=options.timestamps)
+        except _TRANSCRIBE_ERRORS as exc:
+            if not rest:
+                raise
+            log.warning("[CORE] piece %s: gemini failed (%s), falling back to %s", label, exc, ",".join(rest))
+            piece = await _cut(await get_flac(), start, end)
+
+            async def piece_flac() -> Path:
+                return piece
+
+            try:
+                text, name, model = await _run_chain(source, piece_flac, rest, options)
+            except _TRANSCRIBE_ERRORS as fallback:
+                fallback.args = (f"gemini: {exc} | {fallback}",)
+                raise
+            finally:
+                await asyncio.to_thread(piece.unlink, missing_ok=True)
+        log.info("[CORE] piece %s (%.0f-%.0f s): %s", label, start, end, name)
+        return (_shift_tsv(text, start) if options.timestamps else text), name, model
+
+
+async def _gemini_pieces(
+    source: Path, get_flac: Callable[[], Awaitable[Path]], options: TranscribeOptions, rest: tuple[str, ...]
+) -> tuple[str, str, str]:
+    """The recording in pieces of at most 600 s, at most 4 at once; text, providers and models used (a piece Gemini failed names its fallback)."""
+    if not any(row["present"] for row in groq_keys.status("gemini")):
+        raise ProviderError(f"no Gemini key is set: put the names of the keys in TRANSCRIBE_GEMINI_KEYS ({', '.join(gemini_key_names())}); nothing sent", 3, "auth", billed=False)
+    codec = await _gemini_codec(source)
+    windows = gemini_windows(await get_duration(source))
+    gate = asyncio.Semaphore(_GEMINI_CONCURRENCY)
+    tasks = [asyncio.ensure_future(_gemini_piece(source, get_flac, w, f"{i}/{len(windows)}", codec, options, rest, gate)) for i, w in enumerate(windows, 1)]
+    try:
+        results = await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    text = "\n".join(part.strip() for part, _, _ in results if part.strip())
+    return text, ",".join(dict.fromkeys(r[1] for r in results)), ",".join(dict.fromkeys(r[2] for r in results))
+
+
+class _LocalGate:
+    """One local engine at a time per run: each instance holds a model of about 1.4 GB."""
+
+    sem: list[asyncio.Semaphore] = []  # noqa: RUF012 -- reset by _run
+
+    @classmethod
+    def get(cls) -> asyncio.Semaphore:
+        if not cls.sem:
+            cls.sem.append(asyncio.Semaphore(1))
+        return cls.sem[0]
+
+
+def _cf_credentials() -> tuple[str, str] | None:
+    token, account = optional_text("CLOUDFLARE_API_TOKEN"), optional_text("CLOUDFLARE_ACCOUNT_ID")
+    return (token, account) if token and account else None
+
+
+def _cf_budget() -> tuple[float, float]:
+    cap = optional_decimal("TRANSCRIBE_CF_MONTHLY_CAP_USD", Decimal(1), minimum=Decimal(0))
+    free = optional_decimal("TRANSCRIBE_CF_FREE_NEURONS", Decimal(10000), minimum=Decimal(0))
+    return float(cap), float(free)
+
+
+def _cf_post(model: str, payload: dict[str, Any], credentials: tuple[str, str]) -> tuple[int, dict[str, Any]]:
+    token, account = credentials
+    request = urllib.request.Request(  # noqa: S310 -- fixed https root
+        f"{_CF_API_ROOT}/accounts/{account}/ai/run/{model}",
+        data=json.dumps(payload).encode(),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=600) as reply:  # noqa: S310 -- fixed https root  # nosemgrep: dynamic-urllib-use-detected
+            body = json.load(reply)
+            return reply.status, body if isinstance(body, dict) else {}
+    except urllib.error.HTTPError as exc:
+        try:
+            body = json.load(exc)
+            return exc.code, body if isinstance(body, dict) else {}
+        except ValueError:
+            return exc.code, {}
+
+
+def _cf_error(status: int, reply: dict[str, Any], day: str, estimate: float) -> ProviderError:
+    errors = [e for e in reply.get("errors") or [] if isinstance(e, dict)]
+    detail = _redact("; ".join(str(e.get("message")) for e in errors) or "no detail")
+    blocked = any(e.get("code") == _CF_FREE_ALLOWANCE_EXHAUSTED for e in errors)
+    if blocked or 400 <= status < 500 and status != 408:
+        budget.adjust(day, -estimate, blocked=blocked)
+    if blocked:
+        return ProviderError(f"Cloudflare free allowance used up: {detail}", 5, "rate_limited", billed=False)
+    if status in (401, 403):
+        return ProviderError(f"Cloudflare refused the token (HTTP {status}): {detail}", 3, "auth", billed=False)
+    if status == 429:  # noqa: PLR2004
+        return ProviderError(f"Cloudflare rate limit (HTTP 429): {detail}", 5, "rate_limited", billed=False)
+    if status >= 500 or status == 408:  # noqa: PLR2004
+        return ProviderError(f"upload sent, answer lost ({detail}); it may have been billed, not retried", 4, "write_unverified", billed=None)
+    return ProviderError(f"Cloudflare rejected the request (HTTP {status}): {detail}", 4, "rejected", billed=False)
+
+
+async def _cf_transcribe_audio(
+    flac: Path, language: str | None, model: str, *, prompt: str | None, timestamps: bool, vad: bool
+) -> str:
+    credentials = _cf_credentials()
+    if credentials is None:
+        message = "Cloudflare credentials missing (CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID); nothing sent"
+        raise ProviderError(message, 3, "auth", billed=False)
+    seconds = await get_duration(flac)
+    cap, free = _cf_budget()
+    payload: dict[str, Any] = {"audio": base64.b64encode(await asyncio.to_thread(flac.read_bytes)).decode()}
+    if language:
+        payload["language"] = language
+    if prompt:
+        payload["initial_prompt"] = prompt
+    if vad:
+        payload["vad_filter"] = True
+    estimate = budget.estimate_neurons(seconds)
+    day = await asyncio.to_thread(budget.reserve, estimate, cap_usd=cap, free=free)
+    if day is None:
+        raise _cf_budget_error(seconds, cap)
+    try:
+        status, reply = await asyncio.to_thread(_cf_post, model, payload, credentials)
+    except OSError as exc:
+        if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError)):
+            budget.adjust(day, -estimate)
+            raise ProviderError(f"Cloudflare unreachable, nothing sent ({_redact(str(exc))})", 4, "unavailable", billed=False) from exc
+        raise ProviderError(f"upload sent, answer lost ({_redact(str(exc))}); it may have been billed, not retried", 4, "write_unverified", billed=None) from exc
+    if status != 200 or reply.get("success") is not True:  # noqa: PLR2004
+        raise _cf_error(status, reply, day, estimate)
+    result = reply.get("result")
+    usage = result.get("usage") if isinstance(result, dict) else None
+    neurons = usage.get("neurons") if isinstance(usage, dict) else None
+    if type(neurons) in (int, float) and math.isfinite(neurons) and neurons >= 0:
+        budget.adjust(day, neurons - estimate)
+    if timestamps:
+        return _segments_tsv(result)
+    return _checked_response("transcribe", result, billed=True)["text"].strip()
+
+
+def _cf_budget_error(seconds: float, cap: float) -> ProviderError:
+    message = f"Cloudflare budget: {seconds:.0f} s would pass the free allowance or the {cap} USD monthly cap"
+    return ProviderError(message, 5, "budget", billed=False)
+
+
+async def _local_transcribe_audio(flac: Path, language: str | None, *, timestamps: bool) -> str:
+    template = optional_text("TRANSCRIBE_LOCAL_CMD")
+    if not template:
+        message = "TRANSCRIBE_LOCAL_CMD is not set: no local engine to run"
+        raise RuntimeError(message)
+    if timestamps:
+        message = "the local provider returns plain text only; --timestamps needs cloudflare or groq"
+        raise RuntimeError(message)
+    seconds = await get_duration(flac)
+    with tempfile.TemporaryDirectory(prefix="transcribe_local_") as directory:
+        result = Path(directory) / "out.txt"
+        values = {"{input}": str(flac), "{output}": str(result), "{language}": language or ""}
+
+        def fill(token: str) -> str:
+            for name, value in values.items():
+                token = token.replace(name, value)
+            return token
+
+        # no shell: the template is split like a shell line, placeholders are filled per word, empty words dropped
+        argv = [word for word in map(fill, shlex.split(template)) if word]
+        async with _LocalGate.get():
+            process = await asyncio.create_subprocess_exec(
+                *argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=child_environment({})
+            )
+            try:
+                _, stderr = await asyncio.wait_for(process.communicate(), timeout=2 * seconds + 120)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+                message = f"local engine timed out after {2 * seconds + 120:.0f} s"
+                raise TimeoutError(message) from None
+        if process.returncode != 0:
+            message = f"local engine failed (exit {process.returncode}): {stderr.decode(errors='replace')[-300:].strip()}"
+            raise RuntimeError(message)
+        return result.read_text(encoding="utf-8").strip()  # a missing file is an OSError, reported as a local failure
+
+
+# shortcut: timed text travels through the chunk pipeline as "start<TAB>end<TAB>text" lines (seconds), so the str-based
+# chunking and joining stay untouched; upgrade to a segment type if more timed formats appear.
+def _segments_tsv(transcription: Any) -> str:
+    segments = _checked_response("transcribe --timestamps", transcription, billed=True)["segments"]
+    return "\n".join(
+        f"{seg['start']:.3f}\t{seg['end']:.3f}\t{' '.join(seg['text'].split())}"
+        for seg in segments
+        if seg["text"].strip()
+    )
+
+
+def _shift_tsv(text: str, offset: float) -> str:
+    rows = (line.split("\t", 2) for line in text.splitlines() if line.strip())
+    return "\n".join(f"{float(a) + offset:.3f}\t{float(b) + offset:.3f}\t{t}" for a, b, t in rows)
+
+
+def _clock(seconds: float, sep: str = ".") -> str:
+    ms = round(seconds * 1000)
+    return f"{ms // 3_600_000:02d}:{ms // 60_000 % 60:02d}:{ms // 1000 % 60:02d}{sep}{ms % 1000:03d}"
+
+
+def timed_markdown(tsv: str) -> str:
+    rows = [line.split("\t", 2) for line in tsv.splitlines() if line.strip()]
+    return "\n".join(f"[{_clock(float(a))[:8]}] {t}" for a, _, t in rows)
+
+
+def srt(tsv: str) -> str:
+    rows = [line.split("\t", 2) for line in tsv.splitlines() if line.strip()]
+    return "\n".join(
+        f"{n}\n{_clock(float(a), ',')} --> {_clock(float(b), ',')}\n{t}\n" for n, (a, b, t) in enumerate(rows, 1)
+    )
+
+
+class ProviderError(RuntimeError):
+    """A Groq answer mapped onto the exit table; billed=None means the upload may have been charged."""
+
+    def __init__(self, message: str, exit_code: int, kind: str, billed: bool | None, wait: int = 0) -> None:
+        super().__init__(message)
+        self.exit_code, self.kind, self.billed, self.wait = exit_code, kind, billed, wait  # wait: cool-down of a 429's key, seconds
+
+
+def _checked_response(command: str, value: Any, *, billed: bool) -> dict[str, Any]:
+    if callable(getattr(value, "model_dump", None)):
+        value = value.model_dump(exclude_unset=True, warnings=False)
+    for field, required in violations(command, value):
+        message = f"{command}: changed provider response field {field}"
+        if required:
+            raise ProviderError(message, 4, "drift", billed)
+        log.warning("%s (optional field ignored)", message)
+    return value
+
+
+def _retry_after(headers: Any, default: int) -> int:
+    value = (headers.get("retry-after") or "").strip() if headers is not None else ""
+    with contextlib.suppress(ValueError, OverflowError):
+        return max(0, math.ceil(float(value)))  # shortcut: the x-ratelimit-reset-* duration headers are not read, retry-after is
+    try:
+        return max(0, int(email.utils.parsedate_to_datetime(value).timestamp() - time.time()))
+    except (TypeError, ValueError, IndexError):
+        return default
+
+
+_SECRET_RX = re.compile(
+    r"(?i)\b(?:gsk|sk|xai)[-_][A-Za-z0-9_-]{8,}|\bAIza[A-Za-z0-9_-]{20,}|bearer\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|((?:api[_-]?key|token|authorization|secret|password)[\"']?\s*[:=]\s*[\"']?(?:bearer\s+)?)[^\s\"',}]+"
+)
+
+
+def _redact(text: str) -> str:
+    """Provider text can echo the key or a token: drop the configured key and anything token-shaped."""
+    for name in (*groq_key_names(), *gemini_key_names(), "CLOUDFLARE_API_TOKEN"):
+        key = os.environ.get(name, "").strip()
+        if key:
+            text = text.replace(key, "[redacted]")
+    return _SECRET_RX.sub(lambda m: (m.group(1) or "") + "[redacted]", text)
+
+
+def _provider_error(exc: Exception, key: str) -> ProviderError:
+    """Map a Groq failure of the key named ``key`` onto the exit table; a 401/403/429/challenge cools that key."""
+    import httpx2  # noqa: PLC0415
+    from openai import APIConnectionError, APIStatusError  # noqa: PLC0415
+
+    status = exc.status_code if isinstance(exc, APIStatusError) else None
+    detail = _redact(str(exc))
+    response = exc.response if isinstance(exc, APIStatusError) else None
+    headers = response.headers if response is not None else {}
+    challenge = headers.get("cf-mitigated", "").lower() == "challenge"
+    if challenge or status in (401, 403, 429):
+        # a 401 does not heal by itself, so it waits an hour; the rest wait the provider's Retry-After, else a minute
+        wait = groq_keys.cool(key, _retry_after(headers, 3600 if status == 401 else 60), "rate_limited" if status == 429 else "refused")  # noqa: PLR2004
+    if challenge:
+        error = ProviderError("Groq returned an HTTP challenge; request halted", 5, "challenge", billed=False)
+    elif status in (401, 403):
+        error = ProviderError(f"Groq refused the key (HTTP {status}): {detail}", 3, "auth", billed=False)
+    elif status == 429:  # noqa: PLR2004
+        error = ProviderError(f"Groq rate limit (HTTP 429), cool-down {wait} s: {detail}", 5, "rate_limited", billed=False)
+    elif isinstance(exc, APIConnectionError) and isinstance(exc.__cause__, (httpx2.ConnectError, httpx2.ConnectTimeout)):
+        # DNS/TCP/TLS connect failed: no request byte left this machine, so nothing can be billed
+        return ProviderError(f"Groq unreachable, nothing sent ({detail})", 4, "unavailable", billed=False)
+    elif isinstance(exc, APIConnectionError) or (status or 0) >= 500 or status == 408:  # noqa: PLR2004
+        return ProviderError(f"upload sent, answer lost ({detail}); it may have been billed, not retried", 4, "write_unverified", billed=None)
+    else:
+        return ProviderError(f"Groq rejected the request (HTTP {status}): {detail}", 4, "rejected", billed=False)
+    return error
+
+
+def _cooldown_left() -> int:
+    return groq_keys.wait_left()
+
+
+def output_id(path: str | Path, digest: str) -> str:
+    return f"{Path(path).stem}__{digest[:12]}"
+
+
+@dataclass(frozen=True)
+class TranscribeOptions:
+    language: str | None = None
+    prompt: str | None = None
+    model: str | None = None  # explicit --model (needs a single provider); None = each provider's default
+    timestamps: bool = False  # provider segments -> timed .md lines plus a sibling .srt
+    output_name: str | None = None  # `-o FILE.md` with one source: this name instead of <stem>__<sha256-12>.md
+    providers: tuple[str, ...] = (PROVIDER_CF, PROVIDER_LOCAL)  # the chain, tried in order
+    provider: str = PROVIDER_CF  # the chain member being tried (set per attempt)
+    vad: bool = False
+
+
+def _chain(raw: str | None) -> tuple[str, ...]:
+    names = tuple(n.strip() for n in (raw or optional_text("TRANSCRIBE_PROVIDERS") or DEFAULT_PROVIDERS).split(",") if n.strip())
+    unknown = [n for n in names if n not in (PROVIDER_CF, PROVIDER_LOCAL, PROVIDER_GROQ, PROVIDER_GEMINI)]
+    if unknown or not names or len(set(names)) != len(names):
+        message = f"provider list {raw or DEFAULT_PROVIDERS!r} must name each of cloudflare, local, groq, gemini at most once"
+        raise ValueError(message)
+    return names
+
+
+def _model_of(options: TranscribeOptions) -> str:
+    return options.model or {PROVIDER_GROQ: GROQ_DEFAULT_MODEL, PROVIDER_CF: CF_DEFAULT_MODEL, PROVIDER_GEMINI: GEMINI_DEFAULT_MODEL}.get(options.provider, "local-command")
+
+
+def _max_bytes(provider: str = PROVIDER_GROQ) -> int:
+    if provider == PROVIDER_LOCAL:
+        return 2**62  # local windows are duration-limited
+    name, default = ("TRANSCRIBE_CF_MAX_FILE_MB", 20) if provider == PROVIDER_CF else ("GROQ_MAX_FILE_MB", 24)
+    return int(optional_decimal(name, Decimal(default), minimum=Decimal(1)) * 1024 * 1024)
+
+
+async def _run_ffmpeg(command: list[str], time_limit: int, label: str) -> tuple[bytes, bytes]:
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=child_environment({}),
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=time_limit)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        message = f"{label} timed out after {time_limit}s"
+        raise TimeoutError(message) from None
+    if process.returncode != 0:
+        message = f"{label} failed: {stderr.decode() if stderr else 'unknown error'}"
+        raise RuntimeError(message)
+    return stdout or b"", stderr or b""
+
+
+async def get_duration(file_path: str | Path, request_timeout: int = 30) -> float:
+    command = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(file_path),
+    ]
+    stdout, _ = await _run_ffmpeg(command, request_timeout, "ffprobe")
+    return float(stdout.decode().strip())
+
+
+async def _to_flac(source: Path) -> Path:
+    descriptor, temporary = tempfile.mkstemp(suffix=".flac", prefix="transcribe_")
+    os.close(descriptor)
+    output = Path(temporary)
+    command = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(source),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "flac",
+        str(output),
+    ]
+    try:
+        await _run_ffmpeg(command, time_limit=600, label="FLAC transcode")
+    except BaseException:
+        await asyncio.to_thread(output.unlink, missing_ok=True)
+        raise
+    metadata = await asyncio.to_thread(output.stat)
+    log.info("[CORE] %s → FLAC 16k mono (%.1f MB)", source.name, metadata.st_size / 1024 / 1024)
+    return output
+
+
+async def _detect_silences(path: Path) -> list[float]:
+    command = [
+        "ffmpeg",
+        "-i",
+        str(path),
+        "-af",
+        "silencedetect=noise=-30dB:d=0.5",
+        "-f",
+        "null",
+        "-",
+    ]
+    _, stderr = await _run_ffmpeg(command, time_limit=300, label="silencedetect")
+    midpoints: list[float] = []
+    for line in stderr.decode().splitlines():
+        end = _SILENCE_END.search(line)
+        duration = _SILENCE_DUR.search(line)
+        if end and duration:
+            midpoints.append(float(end.group(1)) - float(duration.group(1)) / 2)
+    return midpoints
+
+
+def chunk_windows(
+    duration: float, silences: list[float], target_sec: float
+) -> list[tuple[float, float]]:
+    if duration <= target_sec:
+        return [(0.0, duration)]
+    ordered = sorted(silence for silence in silences if 0 < silence < duration)
+    windows: list[tuple[float, float]] = []
+    start = 0.0
+    while duration - start > target_sec:
+        ideal = start + target_sec
+        fits = [silence for silence in ordered if start + target_sec / 2 < silence <= ideal]
+        cut = fits[-1] if fits else ideal
+        windows.append((start, cut))
+        start = cut
+    windows.append((start, duration))
+    return windows
+
+
+async def _cut(source: Path, start: float, end: float) -> Path:
+    descriptor, temporary = tempfile.mkstemp(suffix=".flac", prefix="chunk_")
+    os.close(descriptor)
+    output = Path(temporary)
+    command = [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        f"{start:.3f}",
+        "-i",
+        str(source),
+        "-t",
+        f"{end - start:.3f}",
+        "-c:a",
+        "flac",
+        str(output),
+    ]
+    try:
+        await _run_ffmpeg(command, time_limit=300, label="chunk cut")
+    except BaseException:
+        await asyncio.to_thread(output.unlink, missing_ok=True)
+        raise
+    return output
+
+
+async def _transcribe_flac(flac: Path, options: TranscribeOptions) -> str:
+    if options.provider == PROVIDER_CF:
+        return await _cf_transcribe_audio(
+            flac, options.language, _model_of(options), prompt=options.prompt, timestamps=options.timestamps, vad=options.vad
+        )
+    if options.provider == PROVIDER_LOCAL:
+        return await _local_transcribe_audio(flac, options.language, timestamps=options.timestamps)
+    return await _groq_transcribe_audio(
+        flac,
+        language=options.language,
+        model=_model_of(options),
+        prompt=options.prompt,
+        timestamps=options.timestamps,
+    )
+
+
+async def _transcribe_window(
+    source: Path, start: float, end: float, options: TranscribeOptions
+) -> str:
+    chunk = await _cut(source, start, end)
+    try:
+        size = (await asyncio.to_thread(chunk.stat)).st_size
+        if size <= _max_bytes(options.provider):
+            text = await _transcribe_flac(chunk, options)
+            return _shift_tsv(text, start) if options.timestamps else text
+        if end - start <= 1:
+            message = "A one-second audio chunk exceeds the provider upload limit"
+            raise RuntimeError(message)
+        middle = (start + end) / 2
+        first = await _transcribe_window(source, start, middle, options)
+        last = await _transcribe_window(source, middle, end, options)
+        return f"{first.strip()}\n{last.strip()}"
+    finally:
+        await asyncio.to_thread(chunk.unlink, missing_ok=True)
+
+
+async def _plan_windows(flac: Path, provider: str, duration: float) -> list[tuple[float, float]]:
+    if provider == PROVIDER_GEMINI:
+        return gemini_windows(duration)
+    limit = _max_bytes(provider)
+    size = flac.stat().st_size
+    target = duration * limit / size * 0.9 if size > limit else duration
+    if provider != PROVIDER_GROQ:
+        target = min(target, _STT_WINDOW_SECONDS)
+    return chunk_windows(duration, await _detect_silences(flac), target) if duration > target else [(0.0, duration)]
+
+
+async def _transcribe_with(flac: Path, name: str, options: TranscribeOptions) -> str:
+    """The whole file through one provider, chunked to that provider's upload limit."""
+    seconds = await get_duration(flac)
+    windows = await _plan_windows(flac, options.provider, seconds)
+    if options.provider == PROVIDER_CF:
+        cap, free = _cf_budget()
+        if not budget.allows(_cloudflare_neurons(windows), cap_usd=cap, free=free):
+            raise _cf_budget_error(seconds, cap)
+    if len(windows) == 1:
+        return await _transcribe_flac(flac, options)
+    log.info("[CORE] chunking %s into %d windows", name, len(windows))
+    parts: list[str] = []
+    for start, end in windows:
+        parts.append(await _transcribe_window(flac, start, end, options))
+    return "\n".join(part.strip() for part in parts if part.strip())
+
+
+async def _run_chain(
+    source: Path, get_flac: Callable[[], Awaitable[Path]], providers: tuple[str, ...], options: TranscribeOptions
+) -> tuple[str, str, str]:
+    """Text, provider and model of the first of ``providers`` that succeeds; the last failure is raised. Gemini works on ``source`` in pieces, the rest on the FLAC."""
+    failures: list[str] = []
+    for i, name in enumerate(providers):
+        step = replace(options, provider=name)
+        try:
+            if name == PROVIDER_GEMINI:
+                return await _gemini_pieces(source, get_flac, step, providers[i + 1 :])
+            return await _transcribe_with(await get_flac(), source.name, step), name, _model_of(step)
+        except _TRANSCRIBE_ERRORS as exc:
+            failures.append(f"{name}: {exc}")
+            if name == providers[-1]:
+                exc.args = (" | ".join(failures),)  # one message names every provider that failed
+                raise
+            log.warning("%s failed, falling back: %s", name, exc)
+    raise AssertionError("empty provider chain")  # _chain never returns one
+
+
+async def transcribe_path(path: str | Path, options: TranscribeOptions | None = None) -> tuple[str, str, str]:
+    """Text, provider and model of the first chain member that succeeds; the last failure is raised."""
+    options = options or TranscribeOptions()
+    made: list[Path] = []
+    lock = asyncio.Lock()
+
+    async def get_flac() -> Path:  # the 16 kHz mono FLAC the Whisper providers take, made once and only when one of them runs
+        async with lock:
+            if not made:
+                made.append(await _to_flac(Path(path)))
+            return made[0]
+
+    try:
+        return await _run_chain(Path(path), get_flac, options.providers, options)
+    finally:
+        for flac in made:
+            with contextlib.suppress(OSError):
+                flac.unlink(missing_ok=True)
+
+
+def media_mime(path: str | Path) -> str:
+    return _MIME_BY_EXTENSION.get(Path(path).suffix.lower(), "application/octet-stream")
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerMeta:
+    src: Path
+    digest: str
+    output: str
+    provider: str
+    model: str
+    mime: str
+    language: str | None = None
+    context: str | None = None
+    complete: bool = True
+    timestamps: bool = False
+    vad: bool = False
+
+
+def render_ledger_md(meta: LedgerMeta, text: str) -> str:
+    stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    lines = [
+        f"# {meta.src.name}",
+        "",
+        "<!-- transcription: "
+        + json.dumps(
+            {
+                "source": str(meta.src.absolute()),
+                "digest": meta.digest,
+                "model": meta.model,
+                "language": meta.language,
+                "context": meta.context,
+                "complete": meta.complete,
+                **({"timestamps": True} if meta.timestamps else {}),
+                **({"vad": True} if meta.vad else {}),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        + " -->",
+        "",
+        f"- **Source**: `{meta.src}`",
+        f"- **SHA-256**: `{meta.digest}`",
+        f"- **Output**: `{meta.output}`",
+        f"- **MIME**: {meta.mime}",
+        f"- **Provider**: {meta.provider}",
+        f"- **Model**: {'local text extraction' if meta.provider == PROVIDER_PDF else meta.model}",
+        f"- **Status**: {'complete' if meta.complete else 'incomplete; retry required'}",
+    ]
+    if meta.language is not None:
+        lines.append(f"- **Language**: {meta.language}")
+    if meta.context is not None:
+        lines.append(f"- **Context**: {meta.context}")
+    lines.extend(("- **Fecha**: " + stamp, "", "---", ""))
+    return "\n".join(lines) + text.strip() + "\n"
+
+
+def backup_existing(destination: Path) -> Path:
+    for number in range(1, 1_000_000):
+        backup = destination.with_name(f"{destination.stem}.prev{number}{destination.suffix}")
+        if not backup.exists():
+            # Retain a verified historical copy before replacing the current
+            # output. A failed replacement must leave the current name intact.
+            content = destination.read_text(encoding="utf-8")
+            atomic_text_write(
+                backup,
+                f"<!-- transcription-history: superseded by {destination.name} -->\n{content}",
+            )
+            return backup
+    message = f"no free .prevN slot for {destination}"
+    raise RuntimeError(message)
+
+
+def write_ledger_md_verified(destination: Path, meta: LedgerMeta, text: str) -> None:
+    content = render_ledger_md(meta, text)
+    expected = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    atomic_text_write(destination, content)
+    actual = hashlib.sha256(destination.read_bytes()).hexdigest()
+    if actual != expected:
+        message = f"read-back mismatch after write: {destination}"
+        raise RuntimeError(message)
+
+
+@dataclass
+class _Result:
+    path: Path
+    status: str  # "ok" | "skipped" | "locked" | "error"
+    detail: str = ""
+    code: int = 1  # exit code of an error: 1 local, else the ProviderError's
+    kind: str = "local"
+    billed: bool | None = False
+
+
+def _collect(paths: list[Path], *, recursive: bool) -> tuple[list[Path], list[Path]]:
+    """Split inputs into transcribable files (media + PDF) and ignored files."""
+    targets: list[Path] = []
+    ignored: list[Path] = []
+    for raw in paths:
+        if raw.is_dir():
+            for f in sorted(raw.rglob("*") if recursive else raw.glob("*")):
+                if f.is_file():
+                    bucket = targets if f.suffix.lower() in TRANSCRIBABLE_EXTENSIONS else ignored
+                    bucket.append(f)
+        elif raw.is_file():
+            bucket = targets if raw.suffix.lower() in TRANSCRIBABLE_EXTENSIONS else ignored
+            bucket.append(raw)
+        else:
+            err.print(f"[yellow]missing:[/] {raw}")
+    return targets, ignored
+
+
+@dataclass(frozen=True, slots=True)
+class PdfExtraction:
+    pages: tuple[str, ...] = ()
+    page_count: int = 0
+    incomplete_pages: tuple[int, ...] = ()
+    error: str | None = None
+
+    @property
+    def complete(self) -> bool:
+        return bool(
+            self.page_count
+            and len(self.pages) == self.page_count
+            and not self.incomplete_pages
+            and self.error is None
+        )
+
+    @property
+    def text(self) -> str:
+        return "\n\n".join(self.pages).strip()
+
+
+def _extract_pdf_pages(source: Path) -> PdfExtraction:
+    try:
+        with source.open("rb") as stream:
+            if stream.read(len(_PDF_MAGIC)) != _PDF_MAGIC:
+                return PdfExtraction(error="unreadable")
+        document = pymupdf.open(str(source))  # type: ignore[no-untyped-call]
+    except Exception:
+        log.warning("Failed to open PDF: %s", source.name, exc_info=True)
+        return PdfExtraction(error="unreadable")
+    try:
+        if document.needs_pass:  # gitleaks:allow (PyMuPDF API attribute, not a credential)
+            return PdfExtraction(error="protected")
+        pages: list[str] = []
+        incomplete: list[int] = []
+        for index in range(document.page_count):
+            text = ""
+            try:
+                page = document.load_page(index)  # type: ignore[no-untyped-call]
+                text = page.get_text("text") or ""
+                if text.strip():
+                    if not _digital_pdf_text([text]):
+                        incomplete.append(index + 1)
+                else:
+                    # PyMuPDF 1.28.2: bboxlog reports rendered images and vector
+                    # paths, unlike get_images(), which can include unused resources.
+                    bounds = page.rect * page.derotation_matrix
+                    if any(
+                        kind != "ignore-text" and not (bounds & box).is_empty  # noqa: PLR2004 -- PyMuPDF display-list opcode
+                        for kind, box in page.get_bboxlog()
+                    ):
+                        incomplete.append(index + 1)
+            except Exception:
+                log.warning("Failed to extract PDF page %d: %s", index, source.name, exc_info=True)
+                incomplete.append(index + 1)
+            pages.append(text)
+        return PdfExtraction(tuple(pages), document.page_count, tuple(incomplete))
+    finally:
+        document.close()  # type: ignore[no-untyped-call]
+
+
+def _digital_pdf_text(pages: list[str]) -> bool:
+    if not pages:
+        return False
+    text = "".join(pages)
+    junk = sum(
+        1
+        for char in text
+        if char == _PDF_REPLACEMENT_CHAR
+        or (not char.isprintable() and char not in _PDF_ALLOWED_CONTROLS)
+    )
+    return bool(text.strip()) and (junk / len(text) if text else 1.0) <= _PDF_MAX_JUNK_RATIO
+
+
+def _extract_pdf_text(src: Path, source_name: str) -> tuple[str, bool]:
+    """Preserve partial text, distinguishing blank pages from unextracted graphics."""
+    result = _extract_pdf_pages(src)
+    if result.error:
+        if result.error == "protected":  # noqa: PLR2004 -- extraction outcome
+            return (
+                f"# {Path(source_name).stem}\n\n"
+                "> Protected/encrypted PDF: extraction requires a password.\n>\n"
+                "> Visible marker: the file is NOT lost. Manual review pending.\n"
+            ), False
+        return f"> PDF unreadable with PyMuPDF: {source_name}\n", False
+    if not result.complete:
+        return (
+            f"# {Path(source_name).stem}\n\n"
+            f"> Incomplete extraction of {result.page_count}-page PDF; review required.\n"
+            f"> Unextracted or failed pages: {', '.join(map(str, result.incomplete_pages)) or 'unknown'}.\n>\n"
+            "> On-demand OCR (review before indexing): "
+            "`xberg extract --ocr true --ocr-language spa --force-ocr true FILE.pdf`.\n>\n"
+            "> Visible marker: the file is NOT lost. Manual review pending.\n\n" + result.text
+        ), False
+    return result.text or "> Blank PDF: no text or graphical content.", True
+
+
+def _completed_output(path: Path, src: Path, digest: str, opts: TranscribeOptions) -> bool:
+    if not path.is_file():
+        return False
+    content = path.read_text(encoding="utf-8")
+    # an optional `<name>-` prefix reads ledgers written before 28/11/2026
+    match = re.search(r"^<!-- (?:[a-z]+-)?transcription: (\{[^\n]+\}) -->$", content, re.MULTILINE)
+
+    # An empty body is never a cache hit: retry it.
+    if match is None or not content.partition("\n---\n")[2].strip():
+        return False
+    stored = json.loads(match.group(1))
+    is_pdf = src.suffix.lower() in PDF_EXTENSIONS
+    timed = opts.timestamps and not is_pdf  # a PDF has no timed form
+    return bool(
+        stored.get("complete")
+        and stored.get("digest") == digest
+        and stored.get("source") == str(src.absolute())
+        and (opts.model is None or is_pdf or stored.get("model") == opts.model)
+        and stored.get("language") == (opts.language or "auto")
+        and stored.get("context") == opts.prompt
+        and bool(stored.get("timestamps")) == timed
+        and (is_pdf or bool(stored.get("vad")) == opts.vad)
+        and (not timed or path.with_suffix(".srt").is_file())
+    )
+
+
+def _report_related_outputs(directory: Path, src: Path, digest: str, destination: Path) -> None:
+    """Surface source revisions and identical bytes with different provenance.
+
+    Retention and deduplication remain explicit product choices; never discard a
+    prior transcription merely because a filename or content hash matches.
+    """
+    for path in directory.glob("*.md"):
+        if path == destination or re.search(r"\.prev\d+$", path.stem):
+            continue
+        text = path.read_text(encoding="utf-8")
+        same_source = f"- **Source**: `{src}`" in text
+        same_digest = f"- **SHA-256**: `{digest}`" in text
+        if same_source or same_digest:
+            log.warning(
+                "Related transcription retained: %s -> %s (same_source=%s, same_bytes=%s)",
+                path,
+                destination,
+                same_source,
+                same_digest,
+            )
+
+
+def _copy_snapshot(src: Path, descriptor: int) -> str:
+    """Copy ``src`` to an already-created temporary file while hashing its bytes."""
+    digest = hashlib.sha256()
+    with os.fdopen(descriptor, "wb") as snapshot, src.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            snapshot.write(block)
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _remove_snapshot(snapshot: Path) -> None:
+    with contextlib.suppress(OSError):
+        snapshot.unlink(missing_ok=True)
+
+
+async def _snapshot_source(src: Path) -> tuple[Path, str]:
+    """Return a temporary, suffix-preserving source copy and its SHA-256 digest."""
+    descriptor, name = tempfile.mkstemp(prefix="transcribe_snapshot_", suffix=src.suffix)
+    snapshot = Path(name)
+    try:
+        digest = await asyncio.to_thread(_copy_snapshot, src, descriptor)
+    except BaseException:
+        # The worker retains the descriptor if cancellation races its copy; unlinking
+        # now leaves it nameless until that worker closes it.
+        _remove_snapshot(snapshot)
+        raise
+    return snapshot, digest
+
+
+async def _transcribe_one(
+    src: Path, opts: TranscribeOptions, out_dir: Path, sem: asyncio.Semaphore, *, force: bool
+) -> _Result:
+    async with sem:
+        snapshot: Path | None = None
+        try:
+            snapshot, digest = await _snapshot_source(src)
+            ident = output_id(src, digest)
+            dest = out_dir / (opts.output_name or f"{ident}.md")
+            if not force and await asyncio.to_thread(_completed_output, dest, src, digest, opts):
+                return _Result(src, _SKIPPED, str(dest))
+            with exclusive_file_lock(
+                CACHE_DIR / "locks" / f"{ident}.lock", blocking=False
+            ) as acquired:
+                if not acquired:
+                    return _Result(src, _LOCKED, str(dest))
+                # Re-check under the lock: another process may have written meanwhile.
+                if not force and await asyncio.to_thread(
+                    _completed_output, dest, src, digest, opts
+                ):
+                    return _Result(src, _SKIPPED, str(dest))
+                subtitles = None
+                provider = model = PROVIDER_PDF
+                pdf = snapshot.suffix.lower() in PDF_EXTENSIONS
+                if pdf:
+                    text, complete = await asyncio.to_thread(_extract_pdf_text, snapshot, src.name)
+                else:
+                    text, provider, model = await transcribe_path(snapshot, opts)
+                    complete = True
+                    subtitles = srt(text) if opts.timestamps else None
+                    if opts.timestamps:
+                        text = timed_markdown(text)
+                if not text.strip():
+                    return _Result(src, _ERROR, "empty transcription")
+                meta = LedgerMeta(
+                    src=src,
+                    digest=digest,
+                    output=ident,
+                    provider=provider,
+                    model=model,
+                    mime=media_mime(src),
+                    language=opts.language or "auto",
+                    context=opts.prompt,
+                    complete=complete,
+                    timestamps=opts.timestamps and not pdf,
+                    vad=opts.vad and not pdf,
+                )
+                if dest.exists():
+                    backup = await asyncio.to_thread(backup_existing, dest)
+                    log.info("--force: previous output retained at %s", backup)
+                if subtitles is not None:
+                    if dest.with_suffix(".srt").exists():
+                        await asyncio.to_thread(backup_existing, dest.with_suffix(".srt"))
+                    await asyncio.to_thread(atomic_text_write, dest.with_suffix(".srt"), subtitles)
+                if not opts.output_name:  # a file the user named sits among files that are not ours
+                    await asyncio.to_thread(_report_related_outputs, out_dir, src, digest, dest)
+                await asyncio.to_thread(write_ledger_md_verified, dest, meta, text)
+                return _Result(src, _OK if complete else _ERROR, str(dest))
+        except ProviderError as exc:
+            log.error("transcribe failed: %s: %s", src, exc)  # noqa: TRY400 -- the message is the whole story
+            return _Result(src, _ERROR, str(exc), exc.exit_code, exc.kind, exc.billed)
+        except _TRANSCRIBE_ERRORS as exc:
+            log.exception("transcribe failed: %s", src)
+            return _Result(src, _ERROR, str(exc))
+        finally:
+            if snapshot is not None:
+                _remove_snapshot(snapshot)
+
+
+async def _run(
+    targets: list[Path], opts: TranscribeOptions, out_dir: Path, jobs: int, *, force: bool
+) -> list[_Result]:
+    # Provider secrets come from the environment only; this CLI has no systemd unit, so it loads them itself.
+    if any(m.suffix.lower() not in PDF_EXTENSIONS for m in targets):
+        _load_secrets()
+    _LocalGate.sem.clear()
+    sem = asyncio.Semaphore(jobs)
+    tasks = [_transcribe_one(m, opts, out_dir, sem, force=force) for m in targets]
+    return await asyncio.gather(*tasks)
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _cloudflare_neurons(windows: list[tuple[float, float]]) -> int:
+    return sum(budget.estimate_neurons(end - start) for start, end in windows)
+
+
+async def _plan_provider(
+    flac: Path, seconds: float, options: TranscribeOptions, ledger: dict, day: str,
+) -> tuple[str, list[tuple[float, float]], int | None, float | None]:
+    """Quote against the preview's running balance, without writing the real ledger."""
+    for name in options.providers:
+        if name == PROVIDER_CF:
+            if not _cf_credentials():
+                continue
+            windows = await _plan_windows(flac, name, seconds)
+            neurons = _cloudflare_neurons(windows)
+            cap, free = _cf_budget()
+            usd = budget.quote(ledger, day, neurons, cap_usd=cap, free=free)
+            if usd is not None:
+                ledger["days"][day] = ledger["days"].get(day, 0.0) + neurons
+                return name, windows, neurons, usd
+        elif name == PROVIDER_GROQ:
+            if groq_keys.usable():
+                return name, await _plan_windows(flac, name, seconds), None, None
+        elif name == PROVIDER_GEMINI:
+            if groq_keys.usable("gemini"):
+                return name, await _plan_windows(flac, name, seconds), None, None
+        elif not options.timestamps and optional_text("TRANSCRIBE_LOCAL_CMD"):
+            return name, await _plan_windows(flac, name, seconds), None, 0.0
+    message = f"no provider in {','.join(options.providers)} is available for this file and options"
+    raise RuntimeError(message)
+
+
+async def _plan_one(
+    src: Path, opts: TranscribeOptions, out_dir: Path, ledger: dict, day: str, *, force: bool
+) -> dict[str, Any]:
+    """What a real run would do for ``src``; local ffmpeg only, never the provider API."""
+    entry: dict[str, Any] = {"path": str(src.absolute()), "bytes": src.stat().st_size}
+    try:
+        digest = await asyncio.to_thread(_sha256, src)
+        dest = out_dir / (opts.output_name or f"{output_id(src, digest)}.md")
+        entry["output"] = str(dest)
+        if opts.timestamps and src.suffix.lower() not in PDF_EXTENSIONS:
+            entry["srt"] = str(dest.with_suffix(".srt"))
+        pdf = src.suffix.lower() in PDF_EXTENSIONS
+        entry["kind"] = "pdf" if pdf else "video" if src.suffix.lower() in VIDEO_EXTENSIONS else "audio"
+        cached = not force and await asyncio.to_thread(_completed_output, dest, src, digest, opts)
+        entry["action"] = "skip" if cached else "extract" if pdf else "transcribe"
+        entry.update(duration_seconds=None, chunks=0, estimated_audio_seconds=0.0)
+        if pdf or cached:
+            return entry
+        flac = await _to_flac(src)
+        try:
+            seconds = await get_duration(flac)
+            name, windows, neurons, usd = await _plan_provider(flac, seconds, opts, ledger, day)
+            step = replace(opts, provider=name)
+        finally:
+            await asyncio.to_thread(flac.unlink, missing_ok=True)
+        # The preview shows field names without audio bytes or prompt content.
+        prompt = "[provided]" if opts.prompt else None
+        if name == PROVIDER_GROQ:
+            fields = _groq_fields(_model_of(step), opts.language, prompt, timestamps=opts.timestamps)
+            request: dict[str, Any] = {"file": "audio/flac", **fields}
+        elif name == PROVIDER_CF:
+            request = {"audio": "audio/flac, base64", "model": _model_of(step)}
+            if opts.language:
+                request["language"] = opts.language
+            if prompt:
+                request["initial_prompt"] = prompt
+            if opts.vad:
+                request["vad_filter"] = True
+        elif name == PROVIDER_GEMINI:
+            request = {"model": _model_of(step), "audio": "original audio stream-copied in pieces of at most 600 s, inline base64", "prompt": "[built in]"}
+        else:
+            request = {"command": "TRANSCRIBE_LOCAL_CMD"}
+        entry["provider"], entry["model"], entry["provider_request"] = name, _model_of(step), request
+        # Groq's and Gemini's price is not known here, so their cost stays null
+        entry.update(estimated_neurons=neurons, estimated_cost_usd=round(usd, 6) if usd is not None else None)
+        # shortcut: a chunk still over the upload limit is split again at run time, so chunks is a minimum.
+        entry.update(
+            duration_seconds=round(windows[-1][1], 2),
+            chunks=len(windows),
+            estimated_audio_seconds=round(sum(end - start for start, end in windows), 2),
+        )
+    except _TRANSCRIBE_ERRORS as exc:
+        entry["error"] = str(exc)
+    return entry
+
+
+def _envelope(
+    outcome: str,
+    exit_code: int,
+    data: dict[str, Any] | None = None,
+    error: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema_version": 2,
+        "ok": exit_code == 0,
+        "outcome": outcome,
+        "exit_code": exit_code,
+        "data": data,
+        "error": error,
+    }
+
+
+def _error(
+    code: str, message: str, next_step: str, *, retryable: bool = False, written: bool = False
+) -> dict[str, Any]:
+    return {
+        "code": code,
+        "message": message,
+        "retryable": retryable,
+        "write_happened": written,
+        "next_step": next_step,
+    }
+
+
+def _emit(envelope: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(envelope, ensure_ascii=False) + "\n")
+
+
+def _doctor_live(name: str) -> tuple[dict[str, Any], ProviderError | None]:
+    """One GET /models with the key in env var ``name`` (free, no audio); never retried."""
+    from openai import APIError  # noqa: PLC0415
+
+    try:
+        async def first_page() -> Any:
+            return await _get_groq_client(name).models.list()
+
+        models = _checked_response("doctor --live", asyncio.run(first_page()), billed=False)
+    except ProviderError as error:
+        return {"ok": False, "kind": error.kind}, error
+    except APIError as exc:
+        error = _provider_error(exc, name)
+        if error.kind == "write_unverified":  # a GET carries nothing billable
+            error = ProviderError(f"Groq unreachable: {_redact(str(exc))}", 4, "unavailable", billed=False)
+        return {"ok": False, "kind": error.kind}, error
+    ids = [model["id"] for model in models["data"]]
+    return {"ok": True, "models": len(ids), "default_model_listed": GROQ_DEFAULT_MODEL in ids}, None
+
+
+def _doctor() -> dict[str, Any]:
+    """Offline setup report: tool paths, secret NAMES, paths. Never a value, never the network."""
+    from importlib.metadata import version  # noqa: PLC0415
+
+    problems: list[str] = []
+    try:
+        chain = _chain(None)
+    except ValueError as exc:
+        chain = ()
+        problems.append(str(exc))
+    needed = [n for name in chain for n in (groq_key_names() if name == PROVIDER_GROQ else gemini_key_names() if name == PROVIDER_GEMINI else _PROVIDER_SECRETS.get(name, ()))]
+    in_env = {n for n in needed if os.environ.get(n, "").strip()}
+    try:
+        _load_secrets()
+    except RuntimeError as exc:
+        problems.append(str(exc))
+    present = [n for n in needed if os.environ.get(n, "").strip()]
+    missing = [n for n in needed if n not in present]
+    source = "none" if not present else "env" if set(present) <= in_env else "config"
+    try:
+        max_mb = {name: _max_bytes(name) // 1024 // 1024 for name in chain if name not in (PROVIDER_LOCAL, PROVIDER_GEMINI)}
+        cap, free = _cf_budget()
+    except RuntimeError as exc:
+        max_mb, cap, free = None, 0.0, 0.0
+        problems.append(str(exc))
+    try:
+        cloudflare_budget = budget.summary(cap_usd=cap, free=free)
+    except (OSError, ValueError) as exc:
+        cloudflare_budget = None
+        problems.append(f"Could not read the Cloudflare ledger: {exc}")
+    tools = {name: shutil.which(name) for name in ("ffmpeg", "ffprobe", "xberg")}
+    problems += [f"{name} is not on PATH" for name in ("ffmpeg", "ffprobe") if not tools[name]]
+    problems += [f"{n} is neither in the environment nor in TRANSCRIBE_ENV_FILE ({SECRETS_FILE})" for n in missing]
+    local_set = bool(optional_text("TRANSCRIBE_LOCAL_CMD"))
+    if PROVIDER_LOCAL in chain and not local_set:
+        problems.append("TRANSCRIBE_LOCAL_CMD is not set: the local fallback cannot run")
+    return {
+        "version": version("transcribe"),
+        "python": sys.version.split()[0],
+        "providers": list(chain),
+        "default_model": {PROVIDER_CF: CF_DEFAULT_MODEL, PROVIDER_GEMINI: GEMINI_DEFAULT_MODEL}.get(chain[0] if chain else "", GROQ_DEFAULT_MODEL),
+        "local_command_set": local_set,
+        "cloudflare_budget": cloudflare_budget,
+        "max_upload_mb": max_mb,
+        "tools": tools,
+        "secrets": {
+            "file": str(SECRETS_FILE) if SECRETS_FILE else None,
+            "file_env": "TRANSCRIBE_ENV_FILE",
+            "config_file": str(CONFIG_FILE),
+            "config_exists": CONFIG_FILE.is_file(),
+            "file_exists": bool(SECRETS_FILE and SECRETS_FILE.is_file()),
+            "names_present": present,
+            "names_missing": missing,
+        },
+        "auth_source": source,  # env | config (TRANSCRIBE_ENV_FILE) | none
+        "paths": {"output": str(DATA_DIR), "locks": str(CACHE_DIR / "locks"), "cache": str(CACHE_DIR)},
+        "groq_keys": groq_keys.status(),  # rotation order; names only, never values
+        "gemini_keys": groq_keys.status("gemini"),
+        "cooldown_seconds_left": _cooldown_left(),
+        "provider_retries": 0,
+        "exit_codes": EXIT_CODES,
+        "problems": problems,
+    }
+
+
+@app.command(
+    epilog=(
+        "[bold]Output:[/bold] [cyan]$XDG_DATA_HOME/transcribe/{stem}__{sha256-12}.md[/cyan] "
+        "(deterministic per source)\n"
+        "[bold]--provider:[/bold] cloudflare,local by default (Cloudflare under a local spend cap, then a local engine); groq (keys rotated, TRANSCRIBE_GROQ_KEYS) and gemini (keys rotated, TRANSCRIBE_GEMINI_KEYS; 10-min pieces, stamped) only when named or set in TRANSCRIBE_PROVIDERS.\n"
+        "[bold]--text:[/bold] print just the transcript on stdout.\n"
+        "[bold]--model:[/bold] model id of the one provider named by --provider.\n"
+        "[bold]--context:[/bold] names/jargon for spelling bias (≤224 tokens).\n"
+        "[bold]--force:[/bold] re-processes existing outputs and keeps the previous one "
+        "as [cyan]<output>.prevN[/cyan] — never deletes.\n"
+        "[bold]Cost:[/bold] a plain run uploads media to Cloudflare Workers AI within the spend cap "
+        "(TRANSCRIBE_CF_MONTHLY_CAP_USD), else runs the local engine; sources with a finished output are "
+        "skipped; [cyan]--dry-run[/cyan] previews provider, seconds and cost without any API call.\n\n"
+        "[bold]Health check:[/bold] [cyan]transcribe doctor [--live] [--json][/cyan] (offline: ffmpeg, "
+        "secret names, paths, cool-down, Cloudflare budget; [cyan]--live[/cyan] adds one free Groq GET /models, no audio)\n\n"
+        "[bold]Self-test:[/bold] [cyan]transcribe selftest [--live][/cyan] (safe local checks only)\n\n"
+        "[bold]Examples:[/bold]\n"
+        '  [cyan]transcribe audio.ogg -l es -c "Workshop vocabulary"[/cyan]\n'
+        '  [cyan]transcribe ./folder -r -l es -c "context"[/cyan]\n'
+        "  [cyan]transcribe informe.pdf[/cyan]\n\n"
+    ),
+)
+def transcribe(
+    paths: Annotated[list[Path], typer.Argument(help="Audio/video/PDF files or folders")],
+    lang: Annotated[
+        str, typer.Option("--lang", "-l", help="ISO language hint, e.g. es/ro/en")
+    ] = "",
+    context: Annotated[
+        str, typer.Option("--context", "-c", help="Names/jargon to bias spelling (≤224 tok)")
+    ] = "",
+    provider: Annotated[
+        str | None,
+        typer.Option(
+            "--provider",
+            help="Comma list overriding TRANSCRIBE_PROVIDERS (default cloudflare,local): cloudflare, local, groq, gemini (opt-in)",
+        ),
+    ] = None,
+    model: Annotated[str | None, typer.Option("--model", help="Model id of the one provider named by --provider")] = None,
+    out_dir: Annotated[
+        Path, typer.Option("--out", "-o", show_default=False,
+                           help="Output dir, or FILE.md for one source. Defaults to the XDG data directory.")
+    ] = DATA_DIR,
+    jobs: Annotated[int, typer.Option("--jobs", min=1, help="Concurrent files (>= 1)")] = 1,
+    *,
+    vad: Annotated[bool, typer.Option("--vad", help="Enable Cloudflare voice activity filtering")] = False,
+    recursive: Annotated[
+        bool, typer.Option("-r", "--recursive", help="Recurse into folders")
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Re-process even if .md exists (previous kept as .prevN, never deleted)",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="List files, provider, durations, chunks, estimated audio seconds and cost; no API call, no output written",
+        ),
+    ] = False,
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Print one JSON envelope on stdout (progress goes to stderr)")
+    ] = False,
+    text: Annotated[
+        bool,
+        typer.Option(
+            "--text",
+            help="One source: print only the transcript on stdout (progress and errors go to stderr); the .md is still written",
+        ),
+    ] = False,
+    timestamps: Annotated[
+        bool,
+        typer.Option(
+            "--timestamps",
+            help="Audio/video: timestamps (hh:mm:ss per segment) in the .md plus a .srt subtitle file next to it",
+        ),
+    ] = False,
+) -> None:
+    """Transcribe each audio/video to a markdown file (local PDFs extracted to text)."""
+    say = err if json_out or text else out
+    missing = [str(p) for p in paths if not p.exists()]
+    targets, ignored = _collect(paths, recursive=recursive)
+    output_name = None
+    if out_dir.suffix.lower() == ".md":
+        output_name, out_dir = out_dir.name, out_dir.parent
+    try:
+        providers = _chain(provider)
+        flag_error = (
+            "--model needs --provider naming exactly one provider" if model and len(providers) != 1
+            else f"Cloudflare spend estimates support only {CF_DEFAULT_MODEL}"
+            if model and providers == (PROVIDER_CF,) and model != CF_DEFAULT_MODEL
+            else "--text prints one transcript: it takes one source, no --json, no --dry-run, no --timestamps"
+            if text and (len(paths) != 1 or json_out or dry_run or timestamps) else None
+        )
+    except ValueError as exc:
+        providers, flag_error = (), str(exc)
+    message = flag_error or (
+        f"Missing input: {', '.join(missing)}" if missing
+        else "No audio/video/PDF to process." if not targets
+        else f"-o {output_name} names one output file, but {len(targets)} sources match; pass a folder"
+        if output_name and len(targets) > 1 else None
+    )
+    if message:
+        err.print(f"[red]{message}[/]")
+        if ignored:
+            err.print(f"Ignored (unsupported): {len(ignored)}")
+        if json_out:
+            _emit(_envelope("usage", 2, error=_error(
+                "usage" if flag_error else "no_input", message,
+                "Fix the options; see --help." if flag_error else "Pass existing audio, video or PDF paths; see --help."
+            )))
+        raise typer.Exit(2)
+
+    opts = TranscribeOptions(
+        language=lang or None,
+        prompt=context or None,
+        model=model,
+        timestamps=timestamps,
+        output_name=output_name,
+        providers=providers,
+        provider=providers[0],
+        vad=vad,
+    )
+
+    if dry_run:
+        async def plan_all() -> list[dict[str, Any]]:
+            try:
+                ledger, day = budget.projection()
+            except (OSError, ValueError) as exc:
+                log.warning("Cloudflare ledger unreadable, excluding Cloudflare from preview: %s", exc)
+                ledger, day = {"days": {}, "blocked_day": ""}, ""
+            return [await _plan_one(t, opts, out_dir, ledger, day, force=force) for t in targets]
+
+        if {PROVIDER_CF, PROVIDER_GROQ, PROVIDER_GEMINI} & set(providers):
+            _load_secrets()
+        files = asyncio.run(plan_all())
+        todo = [f for f in files if f.get("action") != "skip" and "error" not in f]
+        data = {
+            "dry_run": True,
+            "files": files,
+            "ignored": len(ignored),
+            "totals": {
+                "files": len(files),
+                "to_process": len(todo),
+                "to_skip": sum(f.get("action") == "skip" for f in files),
+                "failed_to_plan": sum("error" in f for f in files),
+                "chunks": sum(f["chunks"] for f in todo),
+                "estimated_audio_seconds": round(sum(f["estimated_audio_seconds"] for f in todo), 2),
+                "estimated_neurons": round(sum(f.get("estimated_neurons") or 0 for f in todo), 1),
+                "estimated_cost_usd": round(sum(f.get("estimated_cost_usd") or 0 for f in todo), 6),
+            },
+        }
+        unplanned = data["totals"]["failed_to_plan"]
+        if json_out:
+            _emit(_envelope("error" if unplanned else "preview", int(bool(unplanned)), data, _error(
+                "plan_failed", f"{unplanned} file(s) could not be planned: "
+                + "; ".join(f"{f['path']}: {f['error']}" for f in files if "error" in f),
+                "Check the file (ffprobe it); nothing was sent or written.",
+            ) if unplanned else None))
+        else:
+            for f in files:
+                out.print(
+                    f"{f.get('action', 'error')}: {f['path']} [{f.get('provider', '-')}] "
+                    f"({f.get('duration_seconds')} s, {f.get('chunks')} chunk(s)) {f.get('error', '')}",
+                    soft_wrap=True,
+                )
+            totals = data["totals"]
+            out.print(
+                f"\nDry run: {totals['to_process']} to process, {totals['to_skip']} to skip, "
+                f"{totals['chunks']} chunk(s), ~{totals['estimated_audio_seconds']} audio seconds, "
+                f"~{totals['estimated_neurons']} neurons, ~{totals['estimated_cost_usd']} USD on Cloudflare"
+            )
+        if unplanned:
+            raise typer.Exit(1)
+        return
+
+    # the Groq cool-down only stops a run that has no other provider to fall back to
+    wait = _cooldown_left() if providers == (PROVIDER_GROQ,) and any(t.suffix.lower() not in PDF_EXTENSIONS for t in targets) else 0
+    if wait:
+        message = f"every Groq key is cooling, next in {wait} s; nothing sent"
+        err.print(f"[red]{message}[/]")
+        if json_out:
+            _emit(_envelope("rate_limited", 5, error=_error("rate_limited", message, f"Wait {wait} s, then rerun the same command.")))
+        raise typer.Exit(5)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    say.print(f"Procesando {len(targets)} fichero(s) → {out_dir} (jobs={jobs})")
+    results = asyncio.run(_run(targets, opts, out_dir, jobs, force=force))
+
+    ok = [r for r in results if r.status == _OK]
+    skipped = [r for r in results if r.status == _SKIPPED]
+    locked = [r for r in results if r.status == _LOCKED]
+    errors = [r for r in results if r.status == _ERROR]
+
+    for r in ok:
+        say.print(f"[green]✓[/] {r.path.name} → {Path(r.detail)}")
+    for r in skipped:
+        say.print(f"[dim]→ saltado (ya existe): {r.path.name}[/]")
+    for r in locked:
+        say.print(f"[yellow]Running in another process; skipped: {r.path.name}[/]")
+    for r in errors:
+        err.print(f"[red]✗ {r.path.name}: {r.detail}[/]")
+    for r in ok + skipped:
+        if text:  # the ledger body is what _completed_output also reads
+            sys.stdout.write(Path(r.detail).read_text(encoding="utf-8").partition("\n---\n")[2].strip() + "\n")
+    if ignored:
+        say.print(
+            f"[yellow]{len(ignored)} ignored (unsupported): upload them to Drive if needed.[/]"
+        )
+
+    say.print(
+        f"\nResumen: {len(ok)} ok · {len(skipped)} saltados · "
+        f"{len(locked)} en curso · {len(errors)} errores"
+    )
+    # The worst error decides: blocked (5) > auth (3) > upstream (4) > local (1).
+    code = next((c for c in (5, 3, 4, 1) if any(r.code == c for r in errors)), 1) if errors else 0
+    worst = next((r for r in errors if r.code == code and r.kind == "drift"), None)
+    worst = worst or next((r for r in errors if r.code == code), None)
+    unverified = any(r.billed is None for r in errors)
+    drifted = any(r.kind == "drift" for r in errors)
+    unsent = code == 4 and all(r.kind == "unavailable" for r in errors if r.code == 4)  # noqa: PLR2004
+    if json_out:
+        data = {
+            # A detail ending in .md is the written output (incomplete PDF extraction is status error); else a message.
+            "files": [
+                {"path": str(r.path), "status": r.status, "output": r.detail if r.detail.endswith(".md") else None,
+                 "message": "" if r.detail.endswith(".md") else r.detail,
+                 **({"error_kind": r.kind, "billed": r.billed} if r.status == _ERROR else {})}
+                for r in results
+            ],
+            "ignored": len(ignored),
+            "counts": {"ok": len(ok), "skipped": len(skipped), "locked": len(locked), "error": len(errors)},
+        }
+        failure = _error(
+            "files_failed" if code == 1 else worst.kind,
+            f"{len(errors)} of {len(results)} file(s) failed: "
+            + "; ".join(f"{r.path.name}: {'incomplete output written, review required' if r.detail.endswith('.md') else r.detail}" for r in errors),
+            {1: "Fix the cause and rerun the same command; finished outputs are skipped, never redone.",
+             3: "Wait for any cool-down shown by `transcribe doctor --json`, then fix the refused key (`groq_keys` there) and check it with `transcribe doctor --live --json`.",
+             4: "Groq was unreachable and nothing was sent: rerun the same command later." if unsent
+             else "Report the changed field. Groq accepted the upload and may have billed it; do not replay automatically." if drifted
+             else "Groq rejected the upload. Correct the request before retrying." if all(r.billed is False for r in errors)
+             else "Check data.files[].billed: null means Groq may have charged that upload. Rerun only if paying again is fine.",
+             5: "Groq blocked the request: wait for the cool-down (`transcribe doctor --json`), then rerun the same command."}[code],
+            retryable=code == 1 or unsent,
+            written=bool(ok) or any(r.billed is True or r.detail.endswith(".md") for r in errors),
+        ) if errors else None
+        if failure and unverified:
+            failure["write_happened"] = None  # a paid upload may have landed
+        _emit(_envelope(("error" if code == 1 else worst.kind) if errors else "ok", code, data, failure))
+    if errors:
+        raise typer.Exit(code)
+
+
+def main() -> None:
+    if sys.argv[1:] == ["--self-check"]:
+        with tempfile.TemporaryDirectory() as raw:
+            _self_check(Path(raw))
+        sys.stdout.write(
+            "self-check ok: sparse_pdf=1 hybrid_pdf=1 vector_pdf=1 blank_pdf=1 partial_retry=1 recipe_refresh=1 force_current_survives=1 oversized_chunk=1 dry_run=1 legacy_marker=1 doctor_no_secrets=1 provider_errors=1 no_retries=1 no_abbrev=1\n"
+        )
+        return
+    # Prefix paths named like diagnostic commands with ./ to process them as inputs.
+    args = [a for a in sys.argv[1:] if a != "--json"]
+    if args[:1] == ["doctor"]:
+        _doctor_main(args[1:], json_out="--json" in sys.argv)
+    if args[:1] == ["selftest"]:
+        _selftest_main(args[1:], json_out="--json" in sys.argv)
+    try:
+        code = app(standalone_mode=False)
+    except Exception as exc:
+        # Typer vendors click privately: recognise its usage errors (exit_code 2) by shape, not by import.
+        if getattr(exc, "exit_code", None) != 2 or not hasattr(exc, "format_message"):  # noqa: PLR2004
+            raise
+        if "--json" in sys.argv:
+            _emit(_envelope("usage", 2, error=_error("usage", exc.format_message(), "Fix the arguments; see --help.")))
+        else:
+            exc.show()
+        sys.exit(2)
+    sys.exit(code or 0)
+
+
+def _doctor_main(rest: list[str], *, json_out: bool) -> None:
+    if {"-h", "--help"} & set(rest):
+        sys.stdout.write(
+            "Usage: transcribe doctor [--live] [--json]\n\n"
+            "Offline setup report: tools, secret NAMES, Groq key states, auth_source, paths, cool-down, exit codes.\n"
+            "  --live  one GET /models call to Groq with the first usable key (no audio, not billed)\n"
+            "  --json  one JSON envelope on stdout\n"
+        )
+        sys.exit(0)
+    if set(rest) - {"--live"}:
+        message = f"doctor takes only --live and --json, got {' '.join(rest)}"
+        if json_out:
+            _emit(_envelope("usage", 2, error=_error("usage", message, "Run `transcribe doctor --help`.")))
+        else:
+            err.print(f"[red]{message}[/]")
+        sys.exit(2)
+    report = _doctor()
+    code, failure = (1, _error("doctor_problems", "; ".join(report["problems"]), "Fix the listed problems; see README (Install).")) if report["problems"] else (0, None)
+    if "--live" in rest and report["cooldown_seconds_left"]:
+        code, failure = 5, _error("rate_limited", "every Groq key is cooling; nothing sent.",
+                                  "Wait for `transcribe doctor --json` to show zero, then retry.")
+    elif "--live" in rest and PROVIDER_GROQ not in report["providers"]:
+        report["live"] = {"ok": None, "reason": "only the groq provider has a live check"}
+    elif "--live" in rest and (live_keys := groq_keys.usable()):  # the first key still in rotation
+        report["live"], problem = _doctor_live(live_keys[0])
+        if problem:
+            step = {
+                "auth": f"Wait for any cool-down, then fix {live_keys[0]} and rerun the check.",
+                "drift": "Report the changed field in the Groq model inventory.",
+                "rejected": "Inspect the provider rejection before retrying.",
+                "unavailable": "Retry the read later.",
+            }.get(problem.kind, "Wait for `transcribe doctor --json` to show zero, then retry.")
+            code, failure = problem.exit_code, _error(
+                problem.kind, str(problem), step, retryable=problem.kind == "unavailable"
+            )
+    if json_out:
+        _emit(_envelope("ok" if not code else "degraded" if code == 1 else failure["code"], code, report, failure))
+    else:
+        sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    sys.exit(code)
+
+
+def _selftest_main(rest: list[str], *, json_out: bool) -> None:
+    from transcribe.selftest import run_checks
+
+    if {"-h", "--help"} & set(rest):
+        sys.stdout.write(
+            "Usage: transcribe selftest [--live] [--json]\n\n"
+            "Run built-in offline checks. --live exercises real local PDF and preview commands.\n"
+            "  --json  one JSON envelope on stdout\n"
+        )
+        sys.exit(0)
+    if set(rest) - {"--live"}:
+        failure = _error("usage", "selftest takes only --live and --json.", "Run `transcribe selftest --help`.")
+        if json_out:
+            _emit(_envelope("usage", 2, error=failure))
+        else:
+            err.print(failure["message"])
+        sys.exit(2)
+    checks = run_checks(live="--live" in rest, fixture_check=_self_check)
+    code = int(any(check["status"] == "fail" for check in checks))
+    if json_out:
+        failure = _error("selftest_failed", "A selftest check failed.", "Review data.checks.") if code else None
+        _emit(_envelope("error" if code else "ok", code, {"checks": checks}, failure))
+    else:
+        sys.stdout.write(f"{'COMMAND':<28} {'STATUS':<7} REASON\n")
+        for check in checks:
+            sys.stdout.write(f"{check['command']:<28} {check['status']:<7} {check['reason']}\n")
+    sys.exit(code)
+
+
+def _self_check(root: Path) -> None:
+    from unittest.mock import AsyncMock, patch  # noqa: PLC0415 -- offline fixtures
+
+    src = root / "fixture.pdf"
+    src.write_bytes(b"%PDF-fixture")
+    related = root / "related"
+    related.mkdir()
+    (related / "old.md").write_text(f"- **Source**: `{src}`\n- **SHA-256**: `old-digest`\nold text")
+    with patch.object(log, "warning") as warning:
+        _report_related_outputs(related, src, "new-digest", related / "new.md")
+        assert warning.call_count == 1
+    assert (related / "old.md").read_text().endswith("old text")
+    _self_check_pdf_pages(root)
+    with patch(f"{__name__}._extract_pdf_pages", return_value=PdfExtraction(("short invoice",), 1)):
+        text, complete = _extract_pdf_text(src, src.name)
+        assert complete
+        assert text == "short invoice"  # noqa: PLR2004 -- fixture
+    with patch(
+        f"{__name__}._extract_pdf_pages",
+        return_value=PdfExtraction(("retained page",), 4, (2, 3, 4)),
+    ):
+        text, complete = _extract_pdf_text(src, src.name)
+        assert not complete
+        assert "retained page" in text  # noqa: PLR2004 -- fixture
+    options = TranscribeOptions()
+    output = root / "out"
+    with (
+        patch(f"{__name__}.CACHE_DIR", root / "cache"),
+        patch(f"{__name__}._extract_pdf_text", return_value=(text, False)),
+    ):
+        first = asyncio.run(
+            _transcribe_one(src, options, output, asyncio.Semaphore(1), force=False)
+        )
+        assert first.status == _ERROR
+    with (
+        patch(f"{__name__}.CACHE_DIR", root / "cache"),
+        patch(f"{__name__}._extract_pdf_text", return_value=("completed", True)) as extract,
+    ):
+        second = asyncio.run(
+            _transcribe_one(src, options, output, asyncio.Semaphore(1), force=False)
+        )
+        assert second.status == _OK
+        assert extract.call_count == 1
+        dest = Path(second.detail)
+        before = dest.read_text()
+        with patch(
+            f"{__name__}.write_ledger_md_verified", side_effect=OSError("fixture disk full")
+        ):
+            failed = asyncio.run(
+                _transcribe_one(src, options, output, asyncio.Semaphore(1), force=True)
+            )
+        assert failed.status == _ERROR
+        assert dest.read_text() == before
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    assert _completed_output(dest, src, digest, options)
+    assert not _completed_output(dest, src, digest, TranscribeOptions(language="ro"))
+    full = dest.read_text()
+    dest.write_text(full.partition("\n---\n")[0] + "\n---\n\n")
+    assert not _completed_output(dest, src, digest, options)  # stale empty entry is retried
+    dest.write_text(full)
+
+    async def _cut_fixture(_source: Path, start: float, end: float) -> Path:
+        path = root / f"chunk-{start}-{end}.flac"
+        await asyncio.to_thread(path.write_bytes, b"x" * (20 if end - start > 2 else 5))
+        return path
+
+    with (
+        patch(f"{__name__}._cut", _cut_fixture),
+        patch(f"{__name__}._max_bytes", return_value=10),
+        patch(f"{__name__}._transcribe_flac", AsyncMock(return_value="part")) as send,
+    ):
+        result = asyncio.run(_transcribe_window(src, 0, 4, options))
+        assert send.await_count == 2
+        assert result == "part\npart"  # noqa: PLR2004 -- fixture
+    _self_check_dry_run_and_doctor(root, options)
+    _self_check_provider_errors(root)
+
+
+def _self_check_provider_errors(root: Path) -> None:
+    from unittest.mock import patch  # noqa: PLC0415 -- offline fixtures
+
+    import httpx2 as httpx  # noqa: PLC0415 -- openai 3.x transport
+    import openai  # noqa: PLC0415
+
+    request = httpx.Request("POST", _GROQ_API_ROOT + "/audio/transcriptions")
+
+    def status(cls: type, code: int, headers: dict[str, str] | None = None) -> Exception:
+        return cls("fixture", response=httpx.Response(code, headers=headers or {}, request=request), body=None)
+
+    with patch.object(paths, "STATE_DIR", root), patch.dict(os.environ, {"GROQ_API_KEY": "fixture", "TRANSCRIBE_GROQ_KEYS": ""}):
+        cases = [
+            (status(openai.AuthenticationError, 401, {"retry-after": "5"}), 3, "auth", False),
+            (status(openai.PermissionDeniedError, 403, {"retry-after": "5"}), 3, "auth", False),
+            (status(openai.InternalServerError, 502), 4, "write_unverified", None),
+            (openai.APITimeoutError(request=request), 4, "write_unverified", None),
+            (status(openai.BadRequestError, 400), 4, "rejected", False),
+            (status(openai.RateLimitError, 429, {"retry-after": "7"}), 5, "rate_limited", False),
+        ]
+        for exc, code, kind, billed in cases:
+            error = _provider_error(exc, "GROQ_API_KEY")
+            assert (error.exit_code, error.kind, error.billed) == (code, kind, billed), (exc, error.kind)
+        assert 0 < _cooldown_left() <= 7  # noqa: PLR2004 -- Retry-After fixture
+        with patch(f"{__name__}._get_groq_client", side_effect=AssertionError("upload with every key cooling")):
+            (root / "x.flac").write_bytes(b"x")
+            try:
+                asyncio.run(_groq_transcribe_audio(root / "x.flac"))
+            except ProviderError as halted:
+                assert halted.exit_code == 5  # noqa: PLR2004 -- the only key is cooling
+            else:
+                raise AssertionError("no halt")
+    with patch.dict(os.environ, {"GROQ_API_KEY": "fixture"}):
+        _groq_clients.clear()
+        assert _get_groq_client("GROQ_API_KEY").max_retries == 0
+        _groq_clients.clear()
+    for flag in ("--con", "--conf", "--sen", "--com", "--dry", "--js"):  # click never expands abbreviations
+        try:
+            app([str(root / "x.wav"), flag], standalone_mode=False)
+        except Exception as exc:  # noqa: BLE001 -- click's private usage error, recognised by exit_code
+            assert getattr(exc, "exit_code", None) == 2, flag  # noqa: PLR2004
+        else:
+            raise AssertionError(flag)
+
+
+def _self_check_dry_run_and_doctor(root: Path, options: TranscribeOptions) -> None:
+    import subprocess  # noqa: PLC0415 -- offline fixtures
+    from unittest.mock import patch  # noqa: PLC0415
+
+    options = replace(options, providers=(PROVIDER_GROQ,), provider=PROVIDER_GROQ)  # the fixtures fake Groq
+    tone = root / "tone.wav"
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=2", str(tone)], check=True
+    )
+    plan_out = root / "plan-out"
+    with patch(f"{__name__}._get_groq_client", side_effect=AssertionError("API used in a dry run")), patch.dict(os.environ, {"GROQ_API_KEY": "fixture"}):
+        entry = asyncio.run(_plan_one(tone, options, plan_out, *budget.projection(), force=False))
+        assert (entry["action"], entry["chunks"]) == ("transcribe", 1)  # noqa: PLR2004 -- fixture
+        assert entry["estimated_audio_seconds"] >= 2  # noqa: PLR2004 -- fixture
+        dest = Path(entry["output"])
+        meta = LedgerMeta(tone, _sha256(tone), dest.stem, PROVIDER_GROQ, GROQ_DEFAULT_MODEL, "audio/wav", "auto")
+        write_ledger_md_verified(dest, meta, "cached text")
+        cached = asyncio.run(_plan_one(tone, options, plan_out, *budget.projection(), force=False))
+        assert (cached["action"], cached["chunks"]) == ("skip", 0)
+        dest.write_text(dest.read_text(encoding="utf-8").replace("<!-- transcription: ", "<!-- legacy-transcription: "), encoding="utf-8")
+        assert _completed_output(dest, tone, _sha256(tone), options)  # pre-rename ledgers stay cache hits
+    with patch.dict(os.environ, {"GROQ_API_KEY": "SECRET_CANARY"}):
+        assert "SECRET_CANARY" not in json.dumps(_doctor())
+
+
+def _self_check_pdf_pages(root: Path) -> None:
+    # Real PDF fixtures exercise MuPDF's display list, not a mocked text extractor.
+    invoice = "Short invoice"
+    with pymupdf.open() as scanned, pymupdf.open() as document:  # type: ignore[no-untyped-call]
+        scanned.new_page().insert_text((72, 72), "Scanned clause")
+        image = scanned[0].get_pixmap()
+        document.new_page().insert_text((72, 72), invoice)
+        document.new_page()  # genuinely blank page must remain valid
+        sparse = root / "sparse.pdf"
+        document.save(sparse)
+        result = _extract_pdf_pages(sparse)
+        assert result.complete
+        assert result.page_count == 2
+        assert _extract_pdf_text(sparse, sparse.name)[1]
+        page = document.new_page()
+        page.insert_image(page.rect, pixmap=image)
+        page.set_rotation(90)
+        vector = document.new_page()
+        vector.draw_rect((72, 72, 120, 120))
+        hybrid = root / "hybrid.pdf"
+        document.save(hybrid)
+    result = _extract_pdf_pages(hybrid)
+    assert result.incomplete_pages == (3, 4)
+    assert not result.complete
+    assert invoice in result.text
+    text, complete = _extract_pdf_text(hybrid, hybrid.name)
+    assert not complete
+    assert "3, 4" in text  # noqa: PLR2004 -- expected page numbers
+    assert invoice in text
+    with pymupdf.open() as document:  # type: ignore[no-untyped-call]
+        document.new_page()
+        blank = root / "blank.pdf"
+        document.save(blank)
+    text, complete = _extract_pdf_text(blank, blank.name)
+    assert complete
+    assert text.strip()
+
+
+if __name__ == "__main__":
+    main()

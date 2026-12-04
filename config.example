@@ -1,0 +1,6 @@
+# Provider chain for media; PDFs always use local extraction.
+TRANSCRIBE_PROVIDERS=cloudflare,local
+# Zero keeps Cloudflare usage within the free allowance.
+TRANSCRIBE_CF_MONTHLY_CAP_USD=0
+# Set the path to your own local engine and preserve the placeholders.
+# TRANSCRIBE_LOCAL_CMD=python /path/to/engine.py {input} {output} {language}
