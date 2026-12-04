@@ -13,7 +13,9 @@ END = "<!-- cli-help:end -->"
 def help_for(*command):
     result = subprocess.run(
         ["transcribe", *command, "--help"], check=True, capture_output=True, text=True,
-        env={**os.environ, "COLUMNS": "100", "NO_COLOR": "1", "TERM": "dumb"},
+        # typer forces a differently drawn help under GITHUB_ACTIONS/FORCE_COLOR/PY_COLORS: drop them so CI and local match
+        env={**{k: v for k, v in os.environ.items() if k not in ("GITHUB_ACTIONS", "FORCE_COLOR", "PY_COLORS")},
+             "COLUMNS": "100", "NO_COLOR": "1", "TERM": "dumb"},
     )
     return "\n".join(line.rstrip() for line in result.stdout.splitlines()).strip("\n")
 
