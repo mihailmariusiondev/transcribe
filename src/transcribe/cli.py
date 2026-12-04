@@ -2035,7 +2035,7 @@ def _self_check_provider_errors(root: Path) -> None:
     def status(cls: type, code: int, headers: dict[str, str] | None = None) -> Exception:
         return cls("fixture", response=httpx.Response(code, headers=headers or {}, request=request), body=None)
 
-    with patch.object(paths, "STATE_DIR", root), patch.dict(os.environ, {"GROQ_API_KEY": "fixture", "TRANSCRIBE_GROQ_KEYS": ""}):
+    with patch.object(paths, "STATE_DIR", root), patch.dict(os.environ, {"GROQ_API_KEY": "fixture", "TRANSCRIBE_GROQ_KEYS": "GROQ_API_KEY"}):
         cases = [
             (status(openai.AuthenticationError, 401, {"retry-after": "5"}), 3, "auth", False),
             (status(openai.PermissionDeniedError, 403, {"retry-after": "5"}), 3, "auth", False),
@@ -2056,7 +2056,7 @@ def _self_check_provider_errors(root: Path) -> None:
                 assert halted.exit_code == 5  # noqa: PLR2004 -- the only key is cooling
             else:
                 raise AssertionError("no halt")
-    with patch.dict(os.environ, {"GROQ_API_KEY": "fixture"}):
+    with patch.dict(os.environ, {"GROQ_API_KEY": "fixture", "TRANSCRIBE_GROQ_KEYS": "GROQ_API_KEY"}):
         _groq_clients.clear()
         assert _get_groq_client("GROQ_API_KEY").max_retries == 0
         _groq_clients.clear()
@@ -2079,7 +2079,7 @@ def _self_check_dry_run_and_doctor(root: Path, options: TranscribeOptions) -> No
         ["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=2", str(tone)], check=True
     )
     plan_out = root / "plan-out"
-    with patch(f"{__name__}._get_groq_client", side_effect=AssertionError("API used in a dry run")), patch.dict(os.environ, {"GROQ_API_KEY": "fixture"}):
+    with patch(f"{__name__}._get_groq_client", side_effect=AssertionError("API used in a dry run")), patch.dict(os.environ, {"GROQ_API_KEY": "fixture", "TRANSCRIBE_GROQ_KEYS": "GROQ_API_KEY"}):
         entry = asyncio.run(_plan_one(tone, options, plan_out, *budget.projection(), force=False))
         assert (entry["action"], entry["chunks"]) == ("transcribe", 1)  # noqa: PLR2004 -- fixture
         assert entry["estimated_audio_seconds"] >= 2  # noqa: PLR2004 -- fixture
