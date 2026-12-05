@@ -68,6 +68,9 @@ resolved paths.
   It stream-copies pieces of compatible audio codecs, validates each
   response, and falls back by piece. Its timed output reflects the model's
   stamp granularity.
+  `TRANSCRIBE_GEMINI_MODELS` lists the models best first (`model[:rpm]`,
+  default 5 requests a minute); a piece uses the best model that some key
+  can still serve, and limits are tracked per key and model.
 
 Output and locks use the XDG data and cache directories. The spend ledger
 and cooldowns use the XDG state directory. Review the JSON billing status
@@ -102,7 +105,9 @@ PDF extraction.
 │ *    paths      <path>  Audio/video/PDF files or folders [required]                              │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
-│ --lang        -l      <str>               ISO language hint, e.g. es/ro/en                       │
+│ --lang        -l      <str>               ISO language hint, e.g. es/ro/en; a comma list (es,ro) │
+│                                           for speakers who mix them (Gemini hint; others         │
+│                                           auto-detect)                                           │
 │ --context     -c      <str>               Names/jargon to bias spelling (≤224 tok)               │
 │ --provider            <str>               Comma list overriding TRANSCRIBE_PROVIDERS (default    │
 │                                           cloudflare,local): cloudflare, local, groq, gemini     │
@@ -129,10 +134,12 @@ PDF extraction.
 
  Output: $XDG_DATA_HOME/transcribe/{stem}__{sha256-12}.md (deterministic per source)
  --provider: cloudflare,local by default (Cloudflare under a local spend cap, then a local engine);
- groq (keys rotated, TRANSCRIBE_GROQ_KEYS) and gemini (keys rotated, TRANSCRIBE_GEMINI_KEYS; 10-min
- pieces, stamped) only when named or set in TRANSCRIBE_PROVIDERS.
+ groq (keys rotated, TRANSCRIBE_GROQ_KEYS) and gemini (keys rotated, TRANSCRIBE_GEMINI_KEYS; models
+ in order, TRANSCRIBE_GEMINI_MODELS; 10-min pieces, stamped) only when named or set in
+ TRANSCRIBE_PROVIDERS.
  --text: print just the transcript on stdout.
- --model: model id of the one provider named by --provider.
+ --model: model id of the one provider named by --provider (for gemini it replaces the model
+ chain).
  --context: names/jargon for spelling bias (≤224 tokens).
  --force: re-processes existing outputs and keeps the previous one as <output>.prevN — never
  deletes.

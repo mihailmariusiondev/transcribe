@@ -40,6 +40,7 @@ from transcribe.runtime import (
     SECRET_NAMES,
     child_environment,
     gemini_key_names,
+    gemini_models,
     groq_key_names,
     load_secrets_file,
     optional_decimal,
@@ -62,7 +63,6 @@ PROVIDER_GEMINI = "gemini"
 PROVIDER_PDF = "pymupdf"
 GROQ_DEFAULT_MODEL = "whisper-large-v3-turbo"
 CF_DEFAULT_MODEL = "@cf/openai/whisper-large-v3-turbo"
-GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_PROVIDERS = f"{PROVIDER_CF},{PROVIDER_LOCAL}"
 _PROVIDER_SECRETS = {PROVIDER_CF: ("CLOUDFLARE_WORKERS_AI_TOKEN", "CLOUDFLARE_ACCOUNT_ID")}  # Groq: groq_key_names(), Gemini: gemini_key_names()
 _KEY_BLOCKS = ("rate_limited", "auth", "challenge")  # a Groq answer about this key only: rotate to the next one
@@ -75,14 +75,13 @@ _GEMINI_INLINE_MAX = 14 * 1024 * 1024  # base64 adds a third and the whole reque
 _GEMINI_PIECE_SECONDS = 600  # the longest the model followed to the end in the measurements
 _GEMINI_MIN_PIECE_SECONDS = 30  # a shorter last piece joins the one before
 _GEMINI_CONCURRENCY = 4
-_GEMINI_GAP_S = 4.0  # between two requests of one key (the free tier allows about 15 a minute)
 _GEMINI_WAITS = (30, 120)  # backoff before the second and third try of a piece
 _GEMINI_MAX_COOL_WAIT = 180  # a longer cool-down of every key hands the piece to the next provider
 _GEMINI_AUDIO = {  # ffprobe codec name -> (suffix of the stream-copied piece, MIME); any other codec would need a re-encode
     "aac": (".aac", "audio/aac"), "mp3": (".mp3", "audio/mpeg"), "opus": (".ogg", "audio/ogg"), "vorbis": (".ogg", "audio/ogg"),
     "flac": (".flac", "audio/flac"), "pcm_s16le": (".wav", "audio/wav"), "pcm_s24le": (".wav", "audio/wav"),
 }
-_gemini_next: dict[str, float] = {}  # key name -> monotonic time of its next free request slot
+_gemini_next: dict[tuple[str, str], float] = {}  # (key name, model) -> monotonic time of its next free request slot
 _STAMP = re.compile(r"\[\s*(?:(\d{1,2}):)?(\d{1,3}):([0-5]\d)\s*\]")  # [mm:ss] or [h:mm:ss], also spaced; seconds 00-59 so a garbled [19:17:76] is not one
 _NON_SPEECH = re.compile(  # the tags the model writes for what is not speech: [MUSIC], [NOISE], <noise>, (risas)...
     r"\[[A-Z][A-Z _-]*\]|(?i:[\[<(]\s*(?:music|musica|música|noise|silence|laughter|laughs|applause|inaudible|crosstalk|ruido|risas|silencio|ininteligible|zgomot|muzică|muzica|râsete)\s*[\]>)])"
@@ -91,6 +90,19 @@ _GEMINI_PROMPT = (
     "Transcribe this entire recording verbatim, from the first second to the last, in the original language(s) as spoken. "
     "Start a new line at least every 30 seconds with a timestamp [mm:ss]. Do not skip, summarize or translate anything; continue until the audio ends."
 )
+
+
+def _gemini_language_hint(language: str | None) -> str:
+    """One language: as given; a comma list: speakers who mix them, which stopped the model inventing a third language on a real Spanish/Romanian call."""
+    names = [n.strip() for n in (language or "").split(",") if n.strip()]
+    if len(names) < 2:  # noqa: PLR2004
+        return f" The language is {names[0]}." if names else ""
+    return f" Speakers use {', '.join(names[:-1])} and {names[-1]} (ISO codes or names), often mixed in the same sentence."
+
+
+def _one_language(language: str | None) -> str | None:
+    """The single code Groq, Cloudflare and the local engine take; a comma list (mixed speech) is left to their auto-detect."""
+    return None if language and "," in language else language
 _STT_WINDOW_SECONDS = 180  # bound Worker request latency and local PCM/model memory
 AUDIO_EXTENSIONS = frozenset(
     {".mp3", ".m4a", ".wav", ".ogg", ".opus", ".oga", ".flac", ".aac", ".wma", ".amr", ".mpga"}
@@ -387,28 +399,29 @@ async def _cut_copy(source: Path, start: float, end: float, suffix: str) -> Path
     return output
 
 
-async def _gemini_slot() -> str:
-    """Name of the usable key whose next request slot comes first, the slot reserved; a short cool-down of every key is waited out."""
+async def _gemini_slot(models: dict[str, int]) -> tuple[str, str]:
+    """(key name, model) of the best model with a usable key, on the key whose next slot for it comes first, the slot reserved; a short cool-down of every pair is waited out."""
     while True:
-        live = [r for r in groq_keys.status("gemini") if r["present"] and r["reason"] != "refused"]
-        if not live:
+        live = {m: [r for r in groq_keys.status("gemini", m) if r["present"] and r["reason"] != "refused"] for m in models}
+        if not any(live.values()):
             raise ProviderError(f"no usable Gemini key: none set or all refused ({', '.join(gemini_key_names())}); nothing sent", 3, "auth", billed=False)
-        ready = [r["name"] for r in live if not r["cooling"]]
-        if ready:
-            name = min(ready, key=lambda n: _gemini_next.get(n, 0.0))
-            now = time.monotonic()
-            at = max(now, _gemini_next.get(name, 0.0))
-            _gemini_next[name] = at + _GEMINI_GAP_S  # shortcut: spacing is per process, a 429 rotates the key when two runs overlap
-            await asyncio.sleep(at - now)
-            return name
-        soon = min(r["seconds_left"] for r in live)
+        for model, rpm in models.items():
+            ready = [r["name"] for r in live[model] if not r["cooling"]]
+            if ready:
+                name = min(ready, key=lambda n: _gemini_next.get((n, model), 0.0))
+                now = time.monotonic()
+                at = max(now, _gemini_next.get((name, model), 0.0))
+                _gemini_next[name, model] = at + 60 / rpm  # shortcut: spacing is per process, a 429 rotates the key when two runs overlap
+                await asyncio.sleep(at - now)
+                return name, model
+        soon = min(r["seconds_left"] for rows in live.values() for r in rows)
         if soon > _GEMINI_MAX_COOL_WAIT:
-            raise ProviderError(f"every Gemini key is cooling, next in {soon} s; nothing sent", 5, "rate_limited", billed=False)
+            raise ProviderError(f"every Gemini key is cooling on every model, next in {soon} s; nothing sent", 5, "rate_limited", billed=False)
         await asyncio.sleep(soon)
 
 
-async def _gemini_piece_text(source: Path, start: float, end: float, suffix: str, mime: str, options: TranscribeOptions) -> str:
-    """One piece through Gemini: stamped text. Retries (after 30 s, 2 min) a 5xx, network error or invalid answer; a 429 cools that key and rotates, a refused key is retired."""
+async def _gemini_piece_text(source: Path, start: float, end: float, suffix: str, mime: str, options: TranscribeOptions) -> tuple[str, str]:
+    """One piece through Gemini: stamped text and the model that gave it. Retries (after 30 s, 2 min) a 5xx, network error or invalid answer; a 429 cools that key for that model and rotates, a refused key is retired for that model."""
     piece = await _cut_copy(source, start, end, suffix)
     try:
         audio = await asyncio.to_thread(piece.read_bytes)
@@ -416,26 +429,27 @@ async def _gemini_piece_text(source: Path, start: float, end: float, suffix: str
         await asyncio.to_thread(piece.unlink, missing_ok=True)
     if len(audio) > _GEMINI_INLINE_MAX:  # shortcut: no Files API, a lossless piece this big goes to the next provider
         raise ProviderError(f"piece is {len(audio) // 2**20} MB, too large for an inline request; nothing sent", 4, "rejected", billed=False)
-    prompt = _GEMINI_PROMPT + (f" The language is {options.language}." if options.language else "") + (f" Names and terms that may appear: {options.prompt}." if options.prompt else "")
+    prompt = _GEMINI_PROMPT + _gemini_language_hint(options.language) + (f" Names and terms that may appear: {options.prompt}." if options.prompt else "")
     payload = json.dumps({
         "contents": [{"parts": [{"inline_data": {"mime_type": mime, "data": base64.b64encode(audio).decode()}}, {"text": prompt}]}],
         "generationConfig": {"temperature": 0, "maxOutputTokens": 65536},
     }).encode()
-    url = f"{_GEMINI_ROOT}/v1beta/models/{_model_of(options)}:generateContent"
+    models = gemini_models(options.model)
     for wait in (0, *_GEMINI_WAITS):
         if wait:
             await asyncio.sleep(wait + random.random() * wait / 4)  # noqa: S311
         while True:
-            name = await _gemini_slot()
+            name, model = await _gemini_slot(models)
             try:
-                return _gemini_text(await _gemini_call(os.environ[name].strip(), url, payload), end - start)
+                url = f"{_GEMINI_ROOT}/v1beta/models/{model}:generateContent"
+                return _gemini_text(await _gemini_call(os.environ[name].strip(), url, payload), end - start), model
             except ProviderError as exc:
                 failure = exc
                 if exc.kind == "rate_limited":
-                    log.warning("Gemini key %s: quota, cooled %d s; trying the next key", name, groq_keys.cool(name, exc.wait or 60, "rate_limited", "gemini"))
+                    log.warning("Gemini key %s, %s: quota, cooled %d s; trying the next key or model", name, model, groq_keys.cool(name, exc.wait or 60, "rate_limited", "gemini", model))
                 elif exc.kind == "auth":
-                    log.warning("Gemini key %s refused: retired for a day", name)
-                    groq_keys.cool(name, 86400, "refused", "gemini")
+                    log.warning("Gemini key %s refused on %s: retired for a day", name, model)
+                    groq_keys.cool(name, 86400, "refused", "gemini", model)
                 elif exc.kind == "rejected":
                     raise
                 else:
@@ -452,7 +466,7 @@ async def _gemini_piece(  # noqa: PLR0913
     start, end = window
     async with gate:
         try:
-            text, name, model = await _gemini_piece_text(source, start, end, *codec, options), PROVIDER_GEMINI, _model_of(options)
+            (text, model), name = await _gemini_piece_text(source, start, end, *codec, options), PROVIDER_GEMINI
             text = _gemini_output(text, end - start, timestamps=options.timestamps)
         except _TRANSCRIBE_ERRORS as exc:
             if not rest:
@@ -723,13 +737,14 @@ def _provider_error(exc: Exception, key: str) -> ProviderError:
     response = exc.response if isinstance(exc, APIStatusError) else None
     headers = response.headers if response is not None else {}
     challenge = headers.get("cf-mitigated", "").lower() == "challenge"
-    if challenge or status in (401, 403, 429):
-        # a 401 or a 403 refusal (not a challenge) does not heal by itself, so it waits an hour; the rest wait the provider's Retry-After, else a minute
+    restricted = status == 400 and "organization_restricted" in detail  # noqa: PLR2004 -- Groq answers 400 for an organization it cut off
+    if challenge or restricted or status in (401, 403, 429):
+        # a 401 or a 403 refusal (not a challenge) does not heal by itself, so it waits an hour, a restricted organization a day; the rest wait the provider's Retry-After, else a minute
         refused = status == 401 or (status == 403 and not challenge)  # noqa: PLR2004
-        wait = groq_keys.cool(key, _retry_after(headers, 3600 if refused else 60), "rate_limited" if status == 429 else "refused")  # noqa: PLR2004
+        wait = groq_keys.cool(key, 86400 if restricted else _retry_after(headers, 3600 if refused else 60), "rate_limited" if status == 429 else "refused")  # noqa: PLR2004
     if challenge:
         error = ProviderError("Groq returned an HTTP challenge; request halted", 5, "challenge", billed=False)
-    elif status in (401, 403):
+    elif restricted or status in (401, 403):
         error = ProviderError(f"Groq refused the key (HTTP {status}): {detail}", 3, "auth", billed=False)
     elif status == 429:  # noqa: PLR2004
         error = ProviderError(f"Groq rate limit (HTTP 429), cool-down {wait} s: {detail}", 5, "rate_limited", billed=False)
@@ -773,7 +788,7 @@ def _chain(raw: str | None) -> tuple[str, ...]:
 
 
 def _model_of(options: TranscribeOptions) -> str:
-    return options.model or {PROVIDER_GROQ: GROQ_DEFAULT_MODEL, PROVIDER_CF: CF_DEFAULT_MODEL, PROVIDER_GEMINI: GEMINI_DEFAULT_MODEL}.get(options.provider, "local-command")
+    return options.model or {PROVIDER_GROQ: GROQ_DEFAULT_MODEL, PROVIDER_CF: CF_DEFAULT_MODEL, PROVIDER_GEMINI: ",".join(gemini_models())}.get(options.provider, "local-command")
 
 
 def _max_bytes(provider: str = PROVIDER_GROQ) -> int:
@@ -912,15 +927,16 @@ async def _cut(source: Path, start: float, end: float) -> Path:
 
 
 async def _transcribe_flac(flac: Path, options: TranscribeOptions) -> str:
+    language = _one_language(options.language)
     if options.provider == PROVIDER_CF:
         return await _cf_transcribe_audio(
-            flac, options.language, _model_of(options), prompt=options.prompt, timestamps=options.timestamps, vad=options.vad
+            flac, language, _model_of(options), prompt=options.prompt, timestamps=options.timestamps, vad=options.vad
         )
     if options.provider == PROVIDER_LOCAL:
-        return await _local_transcribe_audio(flac, options.language, timestamps=options.timestamps)
+        return await _local_transcribe_audio(flac, language, timestamps=options.timestamps)
     return await _groq_transcribe_audio(
         flac,
-        language=options.language,
+        language=language,
         model=_model_of(options),
         prompt=options.prompt,
         timestamps=options.timestamps,
@@ -1412,7 +1428,7 @@ async def _plan_provider(
             if groq_keys.usable():
                 return name, await _plan_windows(flac, name, seconds), None, None
         elif name == PROVIDER_GEMINI:
-            if groq_keys.usable("gemini"):
+            if any(r["present"] and not r["cooling"] for m in gemini_models(options.model) for r in groq_keys.status("gemini", m)):
                 return name, await _plan_windows(flac, name, seconds), None, None
         elif not options.timestamps and optional_text("TRANSCRIBE_LOCAL_CMD"):
             return name, await _plan_windows(flac, name, seconds), None, 0.0
@@ -1448,11 +1464,11 @@ async def _plan_one(
         # The preview shows field names without audio bytes or prompt content.
         prompt = "[provided]" if opts.prompt else None
         if name == PROVIDER_GROQ:
-            fields = _groq_fields(_model_of(step), opts.language, prompt, timestamps=opts.timestamps)
+            fields = _groq_fields(_model_of(step), _one_language(opts.language), prompt, timestamps=opts.timestamps)
             request: dict[str, Any] = {"file": "audio/flac", **fields}
         elif name == PROVIDER_CF:
             request = {"audio": "audio/flac, base64", "model": _model_of(step)}
-            if opts.language:
+            if _one_language(opts.language):
                 request["language"] = opts.language
             if prompt:
                 request["initial_prompt"] = prompt
@@ -1568,7 +1584,7 @@ def _doctor() -> dict[str, Any]:
         "version": version("transcribe"),
         "python": sys.version.split()[0],
         "providers": list(chain),
-        "default_model": {PROVIDER_CF: CF_DEFAULT_MODEL, PROVIDER_GEMINI: GEMINI_DEFAULT_MODEL}.get(chain[0] if chain else "", GROQ_DEFAULT_MODEL),
+        "default_model": {PROVIDER_CF: CF_DEFAULT_MODEL, PROVIDER_GEMINI: ",".join(gemini_models())}.get(chain[0] if chain else "", GROQ_DEFAULT_MODEL),
         "local_command_set": local_set,
         "cloudflare_budget": cloudflare_budget,
         "max_upload_mb": max_mb,
@@ -1585,7 +1601,7 @@ def _doctor() -> dict[str, Any]:
         "auth_source": source,  # env | config (TRANSCRIBE_ENV_FILE) | none
         "paths": {"output": str(DATA_DIR), "locks": str(CACHE_DIR / "locks"), "cache": str(CACHE_DIR)},
         "groq_keys": groq_keys.status(),  # rotation order; names only, never values
-        "gemini_keys": groq_keys.status("gemini"),
+        "gemini_keys": [{**row, "model": model} for model in gemini_models() for row in groq_keys.status("gemini", model)],  # one row per key and model
         "cooldown_seconds_left": _cooldown_left(),
         "provider_retries": 0,
         "exit_codes": EXIT_CODES,
@@ -1597,9 +1613,9 @@ def _doctor() -> dict[str, Any]:
     epilog=(
         "[bold]Output:[/bold] [cyan]$XDG_DATA_HOME/transcribe/{stem}__{sha256-12}.md[/cyan] "
         "(deterministic per source)\n"
-        "[bold]--provider:[/bold] cloudflare,local by default (Cloudflare under a local spend cap, then a local engine); groq (keys rotated, TRANSCRIBE_GROQ_KEYS) and gemini (keys rotated, TRANSCRIBE_GEMINI_KEYS; 10-min pieces, stamped) only when named or set in TRANSCRIBE_PROVIDERS.\n"
+        "[bold]--provider:[/bold] cloudflare,local by default (Cloudflare under a local spend cap, then a local engine); groq (keys rotated, TRANSCRIBE_GROQ_KEYS) and gemini (keys rotated, TRANSCRIBE_GEMINI_KEYS; models in order, TRANSCRIBE_GEMINI_MODELS; 10-min pieces, stamped) only when named or set in TRANSCRIBE_PROVIDERS.\n"
         "[bold]--text:[/bold] print just the transcript on stdout.\n"
-        "[bold]--model:[/bold] model id of the one provider named by --provider.\n"
+        "[bold]--model:[/bold] model id of the one provider named by --provider (for gemini it replaces the model chain).\n"
         "[bold]--context:[/bold] names/jargon for spelling bias (≤224 tokens).\n"
         "[bold]--force:[/bold] re-processes existing outputs and keeps the previous one "
         "as [cyan]<output>.prevN[/cyan] — never deletes.\n"
@@ -1618,7 +1634,7 @@ def _doctor() -> dict[str, Any]:
 def transcribe(
     paths: Annotated[list[Path], typer.Argument(help="Audio/video/PDF files or folders")],
     lang: Annotated[
-        str, typer.Option("--lang", "-l", help="ISO language hint, e.g. es/ro/en")
+        str, typer.Option("--lang", "-l", help="ISO language hint, e.g. es/ro/en; a comma list (es,ro) for speakers who mix them (Gemini hint; others auto-detect)")
     ] = "",
     context: Annotated[
         str, typer.Option("--context", "-c", help="Names/jargon to bias spelling (≤224 tok)")
@@ -1709,7 +1725,7 @@ def transcribe(
         raise typer.Exit(2)
 
     opts = TranscribeOptions(
-        language=lang or None,
+        language=",".join(p.strip() for p in lang.split(",") if p.strip()) or None,  # "es, ro" -> "es,ro"
         prompt=context or None,
         model=model,
         timestamps=timestamps,

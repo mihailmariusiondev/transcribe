@@ -22,6 +22,7 @@ _REGISTERED_NAMES = frozenset(
         "TRANSCRIBE_PROVIDERS",
         "TRANSCRIBE_GROQ_KEYS",
         "TRANSCRIBE_GEMINI_KEYS",
+        "TRANSCRIBE_GEMINI_MODELS",
         "TRANSCRIBE_LOCAL_CMD",
         "TRANSCRIBE_CF_MAX_FILE_MB",
         "TRANSCRIBE_CF_MONTHLY_CAP_USD",
@@ -64,6 +65,25 @@ def gemini_key_names() -> tuple[str, ...]:
     """Env-var NAMES of the Gemini keys to rotate through, in order; default is the single GEMINI_API_KEY."""
     raw = optional_text("TRANSCRIBE_GEMINI_KEYS") or "GEMINI_API_KEY"
     return tuple(dict.fromkeys(n.strip() for n in raw.split(",") if n.strip()))
+
+
+_GEMINI_DEFAULT_RPM = 5  # the free tier's per-model limit of the big models; the lite ones allow 15
+_GEMINI_DEFAULT_MODELS = (
+    "gemini-3.8-flash,gemini-3.6-flash,gemini-3-flash,gemini-4-hydrogen,gemini-3.5-flash-lite:15,gemini-3.1-flash-lite:15"
+)
+
+
+def gemini_models(only: str | None = None) -> dict[str, int]:
+    """Gemini model chain, best first, as {model: requests per minute one key may send it}; TRANSCRIBE_GEMINI_MODELS is ``model[:rpm],...``.
+
+    ``only`` (--model) replaces the chain by that one model, with its configured rpm.
+    """
+    chain: dict[str, int] = {}
+    for item in (optional_text("TRANSCRIBE_GEMINI_MODELS") or _GEMINI_DEFAULT_MODELS).split(","):
+        model, _, rpm = item.strip().partition(":")
+        if model:
+            chain.setdefault(model, int(rpm) if rpm.strip().isdigit() and int(rpm) > 0 else _GEMINI_DEFAULT_RPM)
+    return {only: chain.get(only, _GEMINI_DEFAULT_RPM)} if only else chain
 
 
 def optional_text(name: str) -> str | None:

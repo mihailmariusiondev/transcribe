@@ -2,7 +2,7 @@
 
 ``STATE_DIR/<tool>-keys.json`` (``groq-keys.json``, ``gemini-keys.json``) maps a key's env-var NAME (never its value) to
 ``{"until": epoch, "reason": ...}``, so separate invocations do not hammer a key that is out of quota or was refused.
-Every function takes ``tool`` (default ``"groq"``).
+Every function takes ``tool`` (default ``"groq"``). Gemini limits are per key AND model, so its entries are ``NAME:MODEL`` (``model=``).
 """
 
 from __future__ import annotations
@@ -39,8 +39,13 @@ def _left(state: dict, name: str) -> int:
         return 0
 
 
-def cool(name: str, seconds: int, reason: str, tool: str = "groq") -> int:
-    """Cool ``name`` for ``seconds`` (never shortening a longer wait); returns the wait now in force."""
+def _entry(name: str, model: str | None) -> str:
+    return f"{name}:{model}" if model else name
+
+
+def cool(name: str, seconds: int, reason: str, tool: str = "groq", model: str | None = None) -> int:
+    """Cool ``name`` (for ``model``) for ``seconds``, never shortening a longer wait; returns the wait now in force."""
+    name = _entry(name, model)
     with exclusive_file_lock(_file(tool).with_suffix(".lock"), blocking=True):
         state = _read(tool)
         wait = max(_left(state, name), seconds)
@@ -49,17 +54,17 @@ def cool(name: str, seconds: int, reason: str, tool: str = "groq") -> int:
     return wait
 
 
-def status(tool: str = "groq") -> list[dict]:
-    """One row per configured key, in rotation order; the key value is never read into the row."""
+def status(tool: str = "groq", model: str | None = None) -> list[dict]:
+    """One row per configured key, in rotation order (its state for ``model`` when given); the key value is never read into the row."""
     state = _read(tool)
     rows = []
     for name in _NAMES[tool]():
-        wait = _left(state, name)
+        wait = _left(state, _entry(name, model))
         rows.append({
             "name": name,
             "present": bool(os.environ.get(name, "").strip()),
             "cooling": wait > 0,
-            "reason": state.get(name, {}).get("reason") if wait else None,
+            "reason": state.get(_entry(name, model), {}).get("reason") if wait else None,
             "seconds_left": wait,
         })
     return rows

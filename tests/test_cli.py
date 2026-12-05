@@ -393,6 +393,14 @@ def test_overlapping_provider_cooldown_preserves_longer_wait(cli, monkeypatch):
     assert cli.mod._cooldown_left() == 7200
 
 
+def test_groq_organization_restricted_400_cools_the_key_a_day(cli, monkeypatch):
+    monkeypatch.setattr(cli.mod.time, "time", lambda: 1000)
+    error = cli.mod._provider_error(status_error(openai.BadRequestError, 400, message="Error code: 400 - {'error': {'code': 'organization_restricted'}}"), "GROQ_API_KEY")
+    assert (error.exit_code, error.kind) == (3, "auth") and cli.mod._cooldown_left() == 86400
+    plain = cli.mod._provider_error(status_error(openai.BadRequestError, 400), "GROQ_API_KEY")
+    assert plain.kind == "rejected"  # any other 400 is still the request's fault
+
+
 @pytest.mark.parametrize(("headers", "wait"), [({}, 3600), ({"retry-after": "30"}, 30)])
 def test_groq_403_refusal_cools_the_key_an_hour_unless_retry_after(cli, monkeypatch, headers, wait):
     monkeypatch.setattr(cli.mod.time, "time", lambda: 1000)
@@ -709,15 +717,18 @@ def gem(cli, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY_2", KEY2)
     monkeypatch.setenv("TRANSCRIBE_GEMINI_KEYS", "GEMINI_API_KEY,GEMINI_API_KEY_2")
     monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini,local")
+    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "gemini-3.5-flash-lite:15")  # one model: the chain has its own tests
     engine = cli.home / "engine.py"
     engine.write_text("import sys, pathlib\npathlib.Path(sys.argv[2]).write_text('hola local')\n")
     monkeypatch.setenv("TRANSCRIBE_LOCAL_CMD", f"{sys.executable} {engine} {{input}} {{output}} {{language}}")
-    calls, sleeps, state = [], [], {"generate": gemini_reply()}  # generate: a reply tuple, or a function (key, request, size) -> reply
+    calls, sleeps, models, state = [], [], [], {"generate": gemini_reply()}  # generate: a reply tuple, or a function (key, request, size) -> reply
 
     def http(method, url, headers, data=None):
         assert method == "POST" and url.endswith(":generateContent") and headers["x-goog-api-key"] in (KEY1, KEY2)
         request = json.loads(data)
         calls.append((headers["x-goog-api-key"], request))
+        state["model"] = url.rsplit("/", 1)[1].split(":")[0]  # the model of the request being answered
+        models.append(state["model"])
         size = len(base64.b64decode(request["contents"][0]["parts"][0]["inline_data"]["data"]))
         reply = state["generate"]
         return reply(headers["x-goog-api-key"], request, size) if callable(reply) else reply
@@ -729,7 +740,7 @@ def gem(cli, monkeypatch):
     monkeypatch.setattr(cli.mod.asyncio, "sleep", no_sleep)
     long = cli.home / "long.wav"  # 7 s: with 3 s pieces, [0-3] and [3-7]
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=7", str(long)], check=True)
-    cli.gem_calls, cli.gem_sleeps, cli.gem_state, cli.long = calls, sleeps, state, long
+    cli.gem_calls, cli.gem_sleeps, cli.gem_models, cli.gem_state, cli.long = calls, sleeps, models, state, long
 
     def two_pieces():
         monkeypatch.setattr(cli.mod, "_GEMINI_PIECE_SECONDS", 3)
@@ -788,6 +799,57 @@ def test_gemini_requests_of_one_key_are_spaced_4_s(gem, capsys, monkeypatch):
     assert [k for k, _ in gem.gem_calls] == [KEY1, KEY1] and any(3.5 < s <= 4 for s in gem.gem_sleeps)
 
 
+def test_gemini_requests_are_spaced_by_the_rpm_of_their_model(gem, capsys, monkeypatch):
+    gem.two_pieces()
+    monkeypatch.setenv("TRANSCRIBE_GEMINI_KEYS", "GEMINI_API_KEY")
+    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
+    assert gem(str(gem.long), "--json") == 0
+    capsys.readouterr()
+    assert gem.gem_models == ["big", "big"] and any(11.5 < s <= 12 for s in gem.gem_sleeps)  # 5 a minute: 12 s apart
+
+
+DAILY = (429, {}, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "q", "details": [{"violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}})
+
+
+def test_gemini_chain_uses_every_key_of_the_best_model_before_stepping_down(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
+    gem.gem_state["generate"] = lambda key, request, size: DAILY if key == KEY1 and gem.gem_state["model"] == "big" else gemini_reply()
+    assert gem(str(gem.tone), "--json") == 0
+    text = body(envelope(capsys))
+    assert "- **Model**: big" in text and [(k, m) for (k, _), m in zip(gem.gem_calls, gem.gem_models)] == [(KEY1, "big"), (KEY2, "big")]
+    assert set(gem_state_file(gem)) == {"GEMINI_API_KEY:big"}  # the daily limit of one key on one model cools nothing else
+    gem.gem_state["generate"] = lambda key, request, size: DAILY if gem.gem_state["model"] == "big" else gemini_reply()
+    gem.gem_models.clear()
+    assert gem(str(gem.tone), "--json", "--force") == 0
+    assert "- **Model**: small" in body(envelope(capsys)) and gem.gem_models == ["big", "small"]  # KEY1/big was cooling: KEY2 tried big, then small
+    assert set(gem_state_file(gem)) == {"GEMINI_API_KEY:big", "GEMINI_API_KEY_2:big"}
+    gem.gem_models.clear()
+    assert gem(str(gem.tone), "--json", "--force") == 0 and gem.gem_models == ["small"]  # a later run skips the cooled model
+
+
+def test_gemini_model_flag_replaces_the_chain(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
+    assert gem(str(gem.tone), "--json", "--provider", "gemini", "--model", "other") == 0
+    assert "- **Model**: other" in body(envelope(capsys)) and gem.gem_models == ["other"]
+
+
+@pytest.mark.parametrize("lang", ["es,ro", " es , ro "])
+def test_gemini_comma_languages_become_a_mixed_speech_hint(gem, capsys, lang):
+    assert gem(str(gem.tone), "-l", lang, "-c", "Ana", "--json") == 0
+    capsys.readouterr()
+    prompt = gem.gem_calls[0][1]["contents"][0]["parts"][1]["text"]
+    assert "Speakers use es and ro (ISO codes or names), often mixed in the same sentence." in prompt and "Ana" in prompt and "language is" not in prompt
+    assert gem.mod._gemini_language_hint("es,ro,en").startswith(" Speakers use es, ro and en ")
+
+
+def test_comma_languages_are_left_to_auto_detect_by_the_other_engines(cli, capsys, monkeypatch):
+    assert cli(str(cli.tone), "--json", "-l", "es,ro", "--dry-run") == 0
+    request = envelope(capsys)["data"]["files"][0]["provider_request"]
+    assert "language" not in request
+    assert cli(str(cli.tone), "--json", "-l", "es", "--dry-run") == 0 and envelope(capsys)["data"]["files"][0]["provider_request"]["language"] == "es"
+    assert cli.mod._one_language("es,ro") is None and cli.mod._one_language("es") == "es"
+
+
 @pytest.mark.parametrize(("text", "finish", "seconds", "problem"), [
     ("hola", "MAX_TOKENS", 10, "finishReason MAX_TOKENS"),
     ("  ", "STOP", 10, "empty"),
@@ -827,7 +889,8 @@ def test_gemini_429_cools_that_key_and_the_next_key_serves(gem, capsys):
     assert gem(str(gem.tone), "--json") == 0
     assert "- **Provider**: gemini" in body(envelope(capsys)) and [k for k, _ in gem.gem_calls] == [KEY1, KEY2]
     state = gem_state_file(gem)
-    assert set(state) == {"GEMINI_API_KEY"} and state["GEMINI_API_KEY"]["reason"] == "rate_limited" and 30 < state["GEMINI_API_KEY"]["until"] - time.time() <= 35
+    entry = state["GEMINI_API_KEY:gemini-3.5-flash-lite"]  # cooled per key and model
+    assert set(state) == {"GEMINI_API_KEY:gemini-3.5-flash-lite"} and entry["reason"] == "rate_limited" and 30 < entry["until"] - time.time() <= 35
     assert KEY1 not in json.dumps(state)
     gem.gem_calls.clear()
     assert gem(str(gem.tone), "--json", "--force") == 0
@@ -844,7 +907,7 @@ def test_gemini_short_cooldown_of_every_key_is_waited_out(gem, capsys, monkeypat
 
 
 def test_gemini_daily_quota_cools_until_midnight_pacific_and_falls_through(gem, capsys):
-    gem.gem_state["generate"] = (429, {}, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "q", "details": [{"violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}})
+    gem.gem_state["generate"] = DAILY
     assert gem(str(gem.tone), "--json") == 0
     assert "- **Provider**: local" in body(envelope(capsys)) and len(gem.gem_calls) == 2  # one try per key
     left = [row["until"] - time.time() for row in gem_state_file(gem).values()]
@@ -862,7 +925,8 @@ def test_gemini_refused_key_is_retired_and_the_next_serves(gem, capsys):
     assert gem(str(gem.tone), "--json") == 0
     assert "- **Provider**: gemini" in body(envelope(capsys))
     state = gem_state_file(gem)
-    assert state["GEMINI_API_KEY"]["reason"] == "refused" and state["GEMINI_API_KEY"]["until"] - time.time() > 80000
+    entry = state["GEMINI_API_KEY:gemini-3.5-flash-lite"]
+    assert entry["reason"] == "refused" and entry["until"] - time.time() > 80000
 
 
 def test_gemini_alone_reports_the_exit_code(gem, capsys, monkeypatch):
