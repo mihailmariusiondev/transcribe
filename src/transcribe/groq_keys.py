@@ -48,8 +48,9 @@ def cool(name: str, seconds: int, reason: str, tool: str = "groq", model: str | 
     name = _entry(name, model)
     with exclusive_file_lock(_file(tool).with_suffix(".lock"), blocking=True):
         state = _read(tool)
-        wait = max(_left(state, name), seconds)
-        state[name] = {"until": time.time() + wait, "reason": reason}
+        left = _left(state, name)
+        wait = max(left, seconds)
+        state[name] = {"until": time.time() + wait, "reason": state[name]["reason"] if left and left >= seconds else reason}  # a longer wait keeps its own reason
         atomic_text_write(_file(tool), json.dumps(state, sort_keys=True))
     return wait
 

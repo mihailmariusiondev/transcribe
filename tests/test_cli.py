@@ -933,6 +933,59 @@ def test_gemini_late_answer_steps_down_at_once_and_cools_the_model_on_every_key(
     capsys.readouterr()
 
 
+def late_big(gem):
+    def generate(key, request, size):
+        if gem.gem_state["model"] == "big":
+            raise TimeoutError("timed out")
+        return gemini_reply()
+
+    gem.gem_state["generate"] = generate
+
+
+@pytest.mark.parametrize("how", ["flag", "setting"])
+def test_gemini_patient_run_waits_longer_and_steps_down_without_writing_the_slow_cooldown(gem, capsys, monkeypatch, how):
+    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
+    late_big(gem)
+    flags = ["--patient"] if how == "flag" else []
+    if how == "setting":
+        monkeypatch.setenv("TRANSCRIBE_GEMINI_PATIENT", "1")
+    assert gem(str(gem.tone), "--json", *flags) == 0
+    assert "- **Model**: small" in body(envelope(capsys)) and gem.gem_models == ["big", "small"]
+    assert gem.gem_timeouts == [600, 600]  # max(600, 3 x 2 s)
+    assert not (gem.home / "state" / "transcribe" / "gemini-keys.json").exists()  # a fast caller is not demoted by it
+    gem.gem_models.clear()
+    assert gem(str(gem.tone), "--json", "--force", *flags) == 0 and gem.gem_models == ["big", "small"]  # asked again next time
+
+
+def test_gemini_patient_run_ignores_a_slow_cooldown_but_not_a_quota_one(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
+    late_big(gem)
+    assert gem(str(gem.tone), "--json") == 0  # a fast caller cools big as slow on both keys
+    capsys.readouterr()
+    gem.gem_models.clear()
+    gem.gem_state["generate"] = gemini_reply()
+    assert gem(str(gem.tone), "--json", "--force") == 0 and gem.gem_models == ["small"]  # fast: skips it
+    capsys.readouterr()
+    gem.gem_models.clear()
+    assert gem(str(gem.tone), "--json", "--force", "--patient") == 0 and gem.gem_models == ["big"]  # patient: asks it
+    assert "- **Model**: big" in body(envelope(capsys))
+    gem.gem_state["generate"] = lambda key, request, size: DAILY if gem.gem_state["model"] == "big" else gemini_reply()
+    gem.gem_models.clear()
+    assert gem(str(gem.tone), "--json", "--force", "--patient") == 0 and gem.gem_models == ["big", "big", "small"]  # both keys answer 429 and are cooled as rate_limited
+    capsys.readouterr()
+    gem.gem_models.clear()
+    assert gem(str(gem.tone), "--json", "--force", "--patient") == 0 and gem.gem_models == ["small"]  # a real quota cool-down is kept, even over a slow one
+
+
+def test_a_longer_cooldown_keeps_its_reason(gem):
+    keys = gem.mod.groq_keys
+    keys.cool("GEMINI_API_KEY", 3600, "rate_limited", "gemini", "m")
+    keys.cool("GEMINI_API_KEY", 60, "slow", "gemini", "m")
+    assert [r["reason"] for r in keys.status("gemini", "m") if r["name"] == "GEMINI_API_KEY"] == ["rate_limited"]
+    keys.cool("GEMINI_API_KEY", 7200, "slow", "gemini", "m")
+    assert [r["reason"] for r in keys.status("gemini", "m") if r["name"] == "GEMINI_API_KEY"] == ["slow"]
+
+
 def test_gemini_5xx_steps_down_without_cooling_the_model_for_the_other_pieces(gem, capsys, monkeypatch):
     monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
     gem.gem_state["generate"] = lambda key, request, size: busy(503) if gem.gem_state["model"] == "big" else gemini_reply()

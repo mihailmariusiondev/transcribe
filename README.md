@@ -83,6 +83,13 @@ resolved paths.
   can still serve, and limits are tracked per key and model.
 - `TRANSCRIBE_LANG` sets the language hint for runs without `--lang`; it
   takes the same comma list (`es,ro`).
+- Gemini speed or quality: by default a request that is not answered within
+  `10 + seconds/2` s (at most 300) steps down to the next model, and a model
+  that misses it is skipped by every run for an hour. The big models can take
+  80-200 s for a 23 s clip, so background callers that want them use
+  `--patient` or `TRANSCRIBE_GEMINI_PATIENT=1`: the deadline is
+  `max(600, 3 x seconds)`, a miss steps down for that piece only, and the
+  shared hour-long skip is neither written nor obeyed.
 
 Output and locks use the XDG data and cache directories. The spend ledger
 and cooldowns use the XDG state directory. Review the JSON billing status
@@ -142,6 +149,10 @@ PDF extraction.
 │                                            written                                               │
 │ --timestamps                               Audio/video: timestamps (hh:mm:ss per segment) in the │
 │                                            .md plus a .srt subtitle file next to it              │
+│ --patient                                  Gemini: wait up to max(600 s, 3x the audio) for the   │
+│                                            best model instead of stepping down after ~10 s +     │
+│                                            half the audio; for background callers. Default:      │
+│                                            TRANSCRIBE_GEMINI_PATIENT=1                           │
 │ --allow-empty                              A recording without speech is not an error: exit 0,   │
 │                                            nothing written, empty stdout under --text            │
 │ --help         -h                          Show this message and exit.                           │

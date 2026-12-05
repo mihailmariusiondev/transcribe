@@ -407,14 +407,14 @@ async def _cut_copy(source: Path, start: float, end: float, suffix: str) -> Path
     return output
 
 
-async def _gemini_slot(models: dict[str, int]) -> tuple[str, str]:
-    """(key name, model) of the best model with a usable key, on the key whose next slot for it comes first, the slot reserved; a short cool-down of every pair is waited out."""
+async def _gemini_slot(models: dict[str, int], *, patient: bool = False) -> tuple[str, str]:
+    """(key name, model) of the best model with a usable key, on the key whose next slot for it comes first, the slot reserved; a short cool-down of every pair is waited out. A patient run ignores the ``slow`` cool-downs of fast callers."""
     while True:
         live = {m: [r for r in groq_keys.status("gemini", m) if r["present"] and r["reason"] != "refused"] for m in models}
         if not any(live.values()):
             raise ProviderError(f"no usable Gemini key: none set or all refused ({', '.join(gemini_key_names())}); nothing sent", 3, "auth", billed=False)
         for model, rpm in models.items():
-            ready = [r["name"] for r in live[model] if not r["cooling"]]
+            ready = [r["name"] for r in live[model] if not r["cooling"] or (patient and r["reason"] == "slow")]
             if ready:
                 name = min(ready, key=lambda n: _gemini_next.get((n, model), 0.0))
                 now = time.monotonic()
@@ -444,9 +444,10 @@ async def _gemini_piece_text(source: Path, start: float, end: float, suffix: str
         "generationConfig": {"temperature": 0, "maxOutputTokens": 65536},
     }).encode()
     models = gemini_models(options.model)
-    timeout = min(300, 10 + (end - start) / 2)  # shortcut: a guess from the measurements (lite 1.5 s for 23 s, big models 80-200 s), tune when a big model proves faster
+    # shortcut: fast = a guess from the measurements (lite 1.5 s for 23 s, big models 80-200 s); patient = 3x the slowest measured, for background callers that want the best model
+    timeout = max(600, 3 * (end - start)) if options.patient else min(300, 10 + (end - start) / 2)
     while True:
-        name, model = await _gemini_slot(models)
+        name, model = await _gemini_slot(models, patient=options.patient)
         try:
             url = f"{_GEMINI_ROOT}/v1beta/models/{model}:generateContent"
             return _gemini_text(await _gemini_call(os.environ[name].strip(), url, payload, timeout), end - start), model
@@ -463,7 +464,7 @@ async def _gemini_piece_text(source: Path, start: float, end: float, suffix: str
                 groq_keys.cool(name, exc.wait, "missing", "gemini", model)
             else:  # model-wide (5xx, no answer in time, invalid answer, network): the next model, no waiting
                 log.warning("Gemini piece %.0f-%.0f s on %s: %s", start, end, model, exc)
-                for key_name in gemini_key_names() if exc.wait else ():
+                for key_name in gemini_key_names() if exc.wait and not options.patient else ():  # a patient run steps down for this piece only: it must not demote the model for fast callers
                     groq_keys.cool(key_name, exc.wait, "slow", "gemini", model)
                 del models[model]
                 if not models:
@@ -788,6 +789,7 @@ class TranscribeOptions:
     providers: tuple[str, ...] = (PROVIDER_CF, PROVIDER_LOCAL)  # the chain, tried in order
     provider: str = PROVIDER_CF  # the chain member being tried (set per attempt)
     vad: bool = False
+    patient: bool = False  # --patient / TRANSCRIBE_GEMINI_PATIENT=1: wait for the best Gemini model, never write or obey the shared "slow" cool-down
     allow_empty: bool = False  # --allow-empty: a recording without speech is a result (nothing written), not an error
 
 
@@ -1701,6 +1703,13 @@ def transcribe(
             help="Audio/video: timestamps (hh:mm:ss per segment) in the .md plus a .srt subtitle file next to it",
         ),
     ] = False,
+    patient: Annotated[
+        bool,
+        typer.Option(
+            "--patient",
+            help="Gemini: wait up to max(600 s, 3x the audio) for the best model instead of stepping down after ~10 s + half the audio; for background callers. Default: TRANSCRIBE_GEMINI_PATIENT=1",
+        ),
+    ] = False,
     allow_empty: Annotated[
         bool,
         typer.Option(
@@ -1754,6 +1763,7 @@ def transcribe(
         provider=providers[0],
         vad=vad,
         allow_empty=allow_empty,
+        patient=patient or optional_text("TRANSCRIBE_GEMINI_PATIENT") == "1",
     )
 
     if dry_run:
