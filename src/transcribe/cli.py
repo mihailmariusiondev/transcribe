@@ -64,7 +64,7 @@ GROQ_DEFAULT_MODEL = "whisper-large-v3-turbo"
 CF_DEFAULT_MODEL = "@cf/openai/whisper-large-v3-turbo"
 GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_PROVIDERS = f"{PROVIDER_CF},{PROVIDER_LOCAL}"
-_PROVIDER_SECRETS = {PROVIDER_CF: ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID")}  # Groq: groq_key_names(), Gemini: gemini_key_names()
+_PROVIDER_SECRETS = {PROVIDER_CF: ("CLOUDFLARE_WORKERS_AI_TOKEN", "CLOUDFLARE_ACCOUNT_ID")}  # Groq: groq_key_names(), Gemini: gemini_key_names()
 _KEY_BLOCKS = ("rate_limited", "auth", "challenge")  # a Groq answer about this key only: rotate to the next one
 _CF_API_ROOT = "https://api.cloudflare.com/client/v4"
 _CF_FREE_ALLOWANCE_EXHAUSTED = 3036  # Cloudflare error code: the daily free neurons are used up
@@ -508,7 +508,7 @@ class _LocalGate:
 
 
 def _cf_credentials() -> tuple[str, str] | None:
-    token, account = optional_text("CLOUDFLARE_API_TOKEN"), optional_text("CLOUDFLARE_ACCOUNT_ID")
+    token, account = optional_text("CLOUDFLARE_WORKERS_AI_TOKEN"), optional_text("CLOUDFLARE_ACCOUNT_ID")
     return (token, account) if token and account else None
 
 
@@ -560,7 +560,7 @@ async def _cf_transcribe_audio(
 ) -> str:
     credentials = _cf_credentials()
     if credentials is None:
-        message = "Cloudflare credentials missing (CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID); nothing sent"
+        message = "Cloudflare credentials missing (CLOUDFLARE_WORKERS_AI_TOKEN, CLOUDFLARE_ACCOUNT_ID); nothing sent"
         raise ProviderError(message, 3, "auth", billed=False)
     seconds = await get_duration(flac)
     cap, free = _cf_budget()
@@ -706,7 +706,7 @@ _SECRET_RX = re.compile(
 
 def _redact(text: str) -> str:
     """Provider text can echo the key or a token: drop the configured key and anything token-shaped."""
-    for name in (*groq_key_names(), *gemini_key_names(), "CLOUDFLARE_API_TOKEN"):
+    for name in (*groq_key_names(), *gemini_key_names(), "CLOUDFLARE_WORKERS_AI_TOKEN"):
         key = os.environ.get(name, "").strip()
         if key:
             text = text.replace(key, "[redacted]")
@@ -724,8 +724,9 @@ def _provider_error(exc: Exception, key: str) -> ProviderError:
     headers = response.headers if response is not None else {}
     challenge = headers.get("cf-mitigated", "").lower() == "challenge"
     if challenge or status in (401, 403, 429):
-        # a 401 does not heal by itself, so it waits an hour; the rest wait the provider's Retry-After, else a minute
-        wait = groq_keys.cool(key, _retry_after(headers, 3600 if status == 401 else 60), "rate_limited" if status == 429 else "refused")  # noqa: PLR2004
+        # a 401 or a 403 refusal (not a challenge) does not heal by itself, so it waits an hour; the rest wait the provider's Retry-After, else a minute
+        refused = status == 401 or (status == 403 and not challenge)  # noqa: PLR2004
+        wait = groq_keys.cool(key, _retry_after(headers, 3600 if refused else 60), "rate_limited" if status == 429 else "refused")  # noqa: PLR2004
     if challenge:
         error = ProviderError("Groq returned an HTTP challenge; request halted", 5, "challenge", billed=False)
     elif status in (401, 403):

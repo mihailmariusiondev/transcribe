@@ -388,9 +388,16 @@ def test_documented_groq_multipart_fields(cli, capsys, monkeypatch, flags, respo
 
 def test_overlapping_provider_cooldown_preserves_longer_wait(cli, monkeypatch):
     monkeypatch.setattr(cli.mod.time, "time", lambda: 1000)
-    cli.mod._provider_error(status_error(openai.RateLimitError, 429, {"retry-after": "120"}), "GROQ_API_KEY")
+    cli.mod._provider_error(status_error(openai.RateLimitError, 429, {"retry-after": "7200"}), "GROQ_API_KEY")
     cli.mod._provider_error(status_error(openai.PermissionDeniedError, 403), "GROQ_API_KEY")
-    assert cli.mod._cooldown_left() == 120
+    assert cli.mod._cooldown_left() == 7200
+
+
+@pytest.mark.parametrize(("headers", "wait"), [({}, 3600), ({"retry-after": "30"}, 30)])
+def test_groq_403_refusal_cools_the_key_an_hour_unless_retry_after(cli, monkeypatch, headers, wait):
+    monkeypatch.setattr(cli.mod.time, "time", lambda: 1000)
+    cli.mod._provider_error(status_error(openai.PermissionDeniedError, 403, headers), "GROQ_API_KEY")
+    assert cli.mod._cooldown_left() == wait
 
 
 def test_provider_halt_during_preparation_prevents_upload(cli, capsys, monkeypatch):
@@ -412,7 +419,7 @@ def test_provider_halt_during_preparation_prevents_upload(cli, capsys, monkeypat
 
 @pytest.fixture
 def cf(cli, monkeypatch):
-    for name, value in (("CLOUDFLARE_API_TOKEN", "CF_CANARY"), ("CLOUDFLARE_ACCOUNT_ID", "acct")):
+    for name, value in (("CLOUDFLARE_WORKERS_AI_TOKEN", "CF_CANARY"), ("CLOUDFLARE_ACCOUNT_ID", "acct")):
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("TRANSCRIBE_PROVIDERS")
     engine = cli.home / "engine.py"
