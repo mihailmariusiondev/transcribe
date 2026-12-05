@@ -40,6 +40,16 @@ suffix. The metadata header records the source digest, engine and completion
 status. Treat that header as local data if it contains private paths or hints.
 
 `--text` prints one transcript to stdout and still writes the Markdown.
+When the source name is private (a phone number, a person), point `--out` at a
+private temporary directory you delete afterwards: `--text` then leaves nothing
+in the default data directory, and the Markdown name and header stay in that
+directory. `--allow-empty` makes a recording without speech a result (exit 0,
+nothing written, empty stdout under `--text`) instead of exit 1:
+
+```sh
+tmp=$(mktemp -d) && transcribe call.m4a --text --allow-empty --out "$tmp"; rm -rf "$tmp"
+```
+
 `--timestamps` produces timed Markdown and an SRT alongside it with a
 provider that supports timing. The local command returns plain text.
 `--json` writes one schema-version-2 envelope. Progress goes to stderr.
@@ -107,31 +117,34 @@ PDF extraction.
 │ *    paths      <path>  Audio/video/PDF files or folders [required]                              │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
-│ --lang        -l      <str>               ISO language hint, e.g. es/ro/en; a comma list (es,ro) │
-│                                           for speakers who mix them (Gemini hint; others         │
-│                                           auto-detect). Default: TRANSCRIBE_LANG                 │
-│ --context     -c      <str>               Names/jargon to bias spelling (≤224 tok)               │
-│ --provider            <str>               Comma list overriding TRANSCRIBE_PROVIDERS (default    │
-│                                           cloudflare,local): cloudflare, local, groq, gemini     │
-│                                           (opt-in)                                               │
-│ --model               <str>               Model id of the one provider named by --provider       │
-│ --out         -o      <path>              Output dir, or FILE.md for one source. Defaults to the │
-│                                           XDG data directory.                                    │
-│ --jobs                <int range> [x>=1]  Concurrent files (>= 1) [default: 1]                   │
-│ --vad                                     Enable Cloudflare voice activity filtering             │
-│ --recursive   -r                          Recurse into folders                                   │
-│ --force                                   Re-process even if .md exists (previous kept as        │
-│                                           .prevN, never deleted)                                 │
-│ --dry-run                                 List files, provider, durations, chunks, estimated     │
-│                                           audio seconds and cost; no API call, no output written │
-│ --json                                    Print one JSON envelope on stdout (progress goes to    │
-│                                           stderr)                                                │
-│ --text                                    One source: print only the transcript on stdout        │
-│                                           (progress and errors go to stderr); the .md is still   │
-│                                           written                                                │
-│ --timestamps                              Audio/video: timestamps (hh:mm:ss per segment) in the  │
-│                                           .md plus a .srt subtitle file next to it               │
-│ --help        -h                          Show this message and exit.                            │
+│ --lang         -l      <str>               ISO language hint, e.g. es/ro/en; a comma list        │
+│                                            (es,ro) for speakers who mix them (Gemini hint;       │
+│                                            others auto-detect). Default: TRANSCRIBE_LANG         │
+│ --context      -c      <str>               Names/jargon to bias spelling (≤224 tok)              │
+│ --provider             <str>               Comma list overriding TRANSCRIBE_PROVIDERS (default   │
+│                                            cloudflare,local): cloudflare, local, groq, gemini    │
+│                                            (opt-in)                                              │
+│ --model                <str>               Model id of the one provider named by --provider      │
+│ --out          -o      <path>              Output dir, or FILE.md for one source. Defaults to    │
+│                                            the XDG data directory.                               │
+│ --jobs                 <int range> [x>=1]  Concurrent files (>= 1) [default: 1]                  │
+│ --vad                                      Enable Cloudflare voice activity filtering            │
+│ --recursive    -r                          Recurse into folders                                  │
+│ --force                                    Re-process even if .md exists (previous kept as       │
+│                                            .prevN, never deleted)                                │
+│ --dry-run                                  List files, provider, durations, chunks, estimated    │
+│                                            audio seconds and cost; no API call, no output        │
+│                                            written                                               │
+│ --json                                     Print one JSON envelope on stdout (progress goes to   │
+│                                            stderr)                                               │
+│ --text                                     One source: print only the transcript on stdout       │
+│                                            (progress and errors go to stderr); the .md is still  │
+│                                            written                                               │
+│ --timestamps                               Audio/video: timestamps (hh:mm:ss per segment) in the │
+│                                            .md plus a .srt subtitle file next to it              │
+│ --allow-empty                              A recording without speech is not an error: exit 0,   │
+│                                            nothing written, empty stdout under --text            │
+│ --help         -h                          Show this message and exit.                           │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 
  Output: $XDG_DATA_HOME/transcribe/{stem}__{sha256-12}.md (deterministic per source)

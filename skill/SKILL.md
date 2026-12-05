@@ -11,6 +11,8 @@ for tool paths and provider setup. Install from the checkout with
 
 - Media preview: `transcribe "$MEDIA" --dry-run --json`.
 - Transcript on stdout: `transcribe "$MEDIA" --text`.
+- Private recording name or silence is normal: `transcribe "$MEDIA" --text --allow-empty --out "$TMPDIR_PRIVATE"`
+  (empty stdout, exit 0 for no speech; delete that directory afterwards).
 - Digital PDF: `transcribe "$PDF" --out "$MARKDOWN" --json`.
 - Local smoke: `transcribe selftest --live` exercises preview and PDF
   extraction without a provider upload.

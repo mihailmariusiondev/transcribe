@@ -14,7 +14,6 @@ import json
 import math
 import os
 from pathlib import Path
-import random
 import re
 import shlex
 import shutil
@@ -75,7 +74,7 @@ _GEMINI_INLINE_MAX = 14 * 1024 * 1024  # base64 adds a third and the whole reque
 _GEMINI_PIECE_SECONDS = 600  # the longest the model followed to the end in the measurements
 _GEMINI_MIN_PIECE_SECONDS = 30  # a shorter last piece joins the one before
 _GEMINI_CONCURRENCY = 4
-_GEMINI_WAITS = (30, 120)  # backoff before the second and third try of a piece
+_GEMINI_SLOW_COOL = 3600  # a model that does not answer in time is skipped on every key for this long (a 5xx is not: one busy piece must not demote the model for its siblings); measured 80-200 s for 23 s of audio on the big models, 1.5 s on the lite ones
 _GEMINI_MAX_COOL_WAIT = 180  # a longer cool-down of every key hands the piece to the next provider
 _GEMINI_AUDIO = {  # ffprobe codec name -> (suffix of the stream-copied piece, MIME); any other codec would need a re-encode
     "aac": (".aac", "audio/aac"), "mp3": (".mp3", "audio/mpeg"), "opus": (".ogg", "audio/ogg"), "vorbis": (".ogg", "audio/ogg"),
@@ -83,8 +82,8 @@ _GEMINI_AUDIO = {  # ffprobe codec name -> (suffix of the stream-copied piece, M
 }
 _gemini_next: dict[tuple[str, str], float] = {}  # (key name, model) -> monotonic time of its next free request slot
 _STAMP = re.compile(r"\[\s*(?:(\d{1,2}):)?(\d{1,3}):([0-5]\d)\s*\]")  # [mm:ss] or [h:mm:ss], also spaced; seconds 00-59 so a garbled [19:17:76] is not one
-_NON_SPEECH = re.compile(  # the tags the model writes for what is not speech: [MUSIC], [NOISE], <noise>, (risas)...
-    r"\[[A-Z][A-Z _-]*\]|(?i:[\[<(]\s*(?:music|musica|música|noise|silence|laughter|laughs|applause|inaudible|crosstalk|ruido|risas|silencio|ininteligible|zgomot|muzică|muzica|râsete)\s*[\]>)])"
+_NON_SPEECH = re.compile(  # the tags the model writes for what is not speech: [MUSIC], [Beep], <noise>, (pitido), (risas)...; a bracket holding other words is speech
+    r"\[[A-Z][A-Z _-]*\]|(?i:[\[<(]\s*(?:music|musica|música|noise|silence|laughter|laughs|applause|inaudible|crosstalk|beep|bleep|bip|pitido|tone|tono|cough|tos|sigh|suspiro|ruido|risas|silencio|ininteligible|zgomot|sunet|muzică|muzica|râsete)(?:s|ing)?\s*[\]>)])"
 )
 _GEMINI_PROMPT = (
     "Transcribe this entire recording verbatim, from the first second to the last, in the original language(s) as spoken. "
@@ -258,11 +257,11 @@ def _groq_fields(model: str, language: str | None, prompt: str | None, *, timest
     return fields
 
 
-def _gemini_http(method: str, url: str, headers: dict[str, str], data: bytes | None = None) -> tuple[int, dict[str, str], dict[str, Any]]:
+def _gemini_http(method: str, url: str, headers: dict[str, str], data: bytes | None = None, timeout: float = 300) -> tuple[int, dict[str, str], dict[str, Any]]:
     """One Gemini request; returns status, lower-cased headers and the JSON body ({} when there is none)."""
     request = urllib.request.Request(url, data=data, headers=headers, method=method)  # noqa: S310 -- fixed https root
     try:
-        with urllib.request.urlopen(request, timeout=300) as reply:  # noqa: S310 -- fixed https root  # nosemgrep: dynamic-urllib-use-detected
+        with urllib.request.urlopen(request, timeout=timeout) as reply:  # noqa: S310 -- fixed https root  # nosemgrep: dynamic-urllib-use-detected
             status, got, raw = reply.status, reply.headers, reply.read()
     except urllib.error.HTTPError as exc:
         status, got, raw = exc.code, exc.headers, exc.read()
@@ -273,11 +272,16 @@ def _gemini_http(method: str, url: str, headers: dict[str, str], data: bytes | N
     return status, {k.lower(): v for k, v in got.items()}, body if isinstance(body, dict) else {}
 
 
+def _until_pacific_midnight() -> int:
+    """Seconds until midnight Pacific (+5 min), when the daily quotas reset: https://ai.google.dev/gemini-api/docs/rate-limits.md.txt"""
+    now = datetime.now(ZoneInfo("America/Los_Angeles"))  # shortcut: needs the host's tz database (Linux has it), loaded here so a host without it only loses this branch
+    return math.ceil((now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() - now.timestamp()) + 300
+
+
 def _gemini_cool_seconds(body: dict[str, Any], headers: dict[str, str]) -> int:
     """How long a 429 keeps its key out: until midnight Pacific (+5 min) for a daily quota, else the retryDelay, else Retry-After, else 60 s."""
-    if "PerDay" in json.dumps(body):  # requests per day reset at midnight Pacific: https://ai.google.dev/gemini-api/docs/rate-limits.md.txt
-        now = datetime.now(ZoneInfo("America/Los_Angeles"))  # shortcut: needs the host's tz database (Linux has it), loaded here so a host without it only loses this branch
-        return math.ceil((now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp() - now.timestamp()) + 300
+    if "PerDay" in json.dumps(body):
+        return _until_pacific_midnight()
     failure = body.get("error") if isinstance(body.get("error"), dict) else {}
     for detail in failure.get("details") or []:
         with contextlib.suppress(AttributeError, ValueError):
@@ -294,13 +298,17 @@ def _gemini_error(status: int, body: dict[str, Any], headers: dict[str, str] | N
         return ProviderError(f"Gemini quota exhausted (HTTP {status}): {detail}", 5, "rate_limited", billed=False, wait=_gemini_cool_seconds(body, headers or {}))
     if status >= 500 or status == 408:  # noqa: PLR2004
         return ProviderError(f"Gemini answered HTTP {status}: {detail}", 4, "write_unverified", billed=None)
+    if status == 404:  # noqa: PLR2004 -- this model does not exist for this key: skip the pair until the next provider day, the rest of the chain still works
+        return ProviderError(f"Gemini model not available for this key (HTTP 404): {detail}", 4, "rejected", billed=False, wait=_until_pacific_midnight())
     return ProviderError(f"Gemini rejected the request (HTTP {status}): {detail}", 4, "rejected", billed=False)
 
 
-async def _gemini_call(key: str, url: str, data: bytes) -> dict[str, Any]:
+async def _gemini_call(key: str, url: str, data: bytes, timeout: float) -> dict[str, Any]:
     try:
-        status, headers, body = await asyncio.to_thread(_gemini_http, "POST", url, {"x-goog-api-key": key, "Content-Type": "application/json"}, data)
+        status, headers, body = await asyncio.to_thread(_gemini_http, "POST", url, {"x-goog-api-key": key, "Content-Type": "application/json"}, data, timeout)
     except OSError as exc:
+        if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+            raise ProviderError(f"Gemini did not answer in {timeout:.0f} s", 4, "write_unverified", billed=None, wait=_GEMINI_SLOW_COOL) from exc
         if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError)):
             raise ProviderError(f"Gemini unreachable, nothing sent ({_redact(str(exc))})", 4, "unavailable", billed=False) from exc
         raise ProviderError(f"request sent, answer lost ({_redact(str(exc))})", 4, "write_unverified", billed=None) from exc
@@ -421,7 +429,8 @@ async def _gemini_slot(models: dict[str, int]) -> tuple[str, str]:
 
 
 async def _gemini_piece_text(source: Path, start: float, end: float, suffix: str, mime: str, options: TranscribeOptions) -> tuple[str, str]:
-    """One piece through Gemini: stamped text and the model that gave it. Retries (after 30 s, 2 min) a 5xx, network error or invalid answer; a 429 cools that key for that model and rotates, a refused key is retired for that model."""
+    """One piece through Gemini: stamped text and the model that gave it. Never sleeps to retry: a 429 cools that key for that model and rotates, a refused key is retired for that model,
+    a 404 cools the pair until midnight Pacific, an answer not in time cools the model on every key; any failure steps down to the next model, and the last one's is raised."""
     piece = await _cut_copy(source, start, end, suffix)
     try:
         audio = await asyncio.to_thread(piece.read_bytes)
@@ -435,27 +444,30 @@ async def _gemini_piece_text(source: Path, start: float, end: float, suffix: str
         "generationConfig": {"temperature": 0, "maxOutputTokens": 65536},
     }).encode()
     models = gemini_models(options.model)
-    for wait in (0, *_GEMINI_WAITS):
-        if wait:
-            await asyncio.sleep(wait + random.random() * wait / 4)  # noqa: S311
-        while True:
-            name, model = await _gemini_slot(models)
-            try:
-                url = f"{_GEMINI_ROOT}/v1beta/models/{model}:generateContent"
-                return _gemini_text(await _gemini_call(os.environ[name].strip(), url, payload), end - start), model
-            except ProviderError as exc:
-                failure = exc
-                if exc.kind == "rate_limited":
-                    log.warning("Gemini key %s, %s: quota, cooled %d s; trying the next key or model", name, model, groq_keys.cool(name, exc.wait or 60, "rate_limited", "gemini", model))
-                elif exc.kind == "auth":
-                    log.warning("Gemini key %s refused on %s: retired for a day", name, model)
-                    groq_keys.cool(name, 86400, "refused", "gemini", model)
-                elif exc.kind == "rejected":
+    timeout = min(300, 10 + (end - start) / 2)  # shortcut: a guess from the measurements (lite 1.5 s for 23 s, big models 80-200 s), tune when a big model proves faster
+    while True:
+        name, model = await _gemini_slot(models)
+        try:
+            url = f"{_GEMINI_ROOT}/v1beta/models/{model}:generateContent"
+            return _gemini_text(await _gemini_call(os.environ[name].strip(), url, payload, timeout), end - start), model
+        except ProviderError as exc:
+            if exc.kind == "rate_limited":
+                log.warning("Gemini key %s, %s: quota, cooled %d s; trying the next key or model", name, model, groq_keys.cool(name, exc.wait or 60, "rate_limited", "gemini", model))
+            elif exc.kind == "auth":
+                log.warning("Gemini key %s refused on %s: retired for a day", name, model)
+                groq_keys.cool(name, 86400, "refused", "gemini", model)
+            elif exc.kind == "rejected":
+                if not exc.wait:
                     raise
-                else:
-                    log.warning("Gemini piece %.0f-%.0f s: %s", start, end, exc)
-                    break  # model-wide (503 "high demand", network, invalid answer): wait, ask again
-    raise failure
+                log.warning("Gemini key %s, %s: not available, cooled until midnight Pacific; trying the next key or model", name, model)
+                groq_keys.cool(name, exc.wait, "missing", "gemini", model)
+            else:  # model-wide (5xx, no answer in time, invalid answer, network): the next model, no waiting
+                log.warning("Gemini piece %.0f-%.0f s on %s: %s", start, end, model, exc)
+                for key_name in gemini_key_names() if exc.wait else ():
+                    groq_keys.cool(key_name, exc.wait, "slow", "gemini", model)
+                del models[model]
+                if not models:
+                    raise
 
 
 async def _gemini_piece(  # noqa: PLR0913
@@ -776,6 +788,7 @@ class TranscribeOptions:
     providers: tuple[str, ...] = (PROVIDER_CF, PROVIDER_LOCAL)  # the chain, tried in order
     provider: str = PROVIDER_CF  # the chain member being tried (set per attempt)
     vad: bool = False
+    allow_empty: bool = False  # --allow-empty: a recording without speech is a result (nothing written), not an error
 
 
 def _chain(raw: str | None) -> tuple[str, ...]:
@@ -1349,7 +1362,7 @@ async def _transcribe_one(
                     if opts.timestamps:
                         text = timed_markdown(text)
                 if not text.strip():
-                    return _Result(src, _ERROR, "empty transcription")
+                    return _Result(src, _OK, "") if opts.allow_empty else _Result(src, _ERROR, "empty transcription")
                 meta = LedgerMeta(
                     src=src,
                     digest=digest,
@@ -1688,6 +1701,13 @@ def transcribe(
             help="Audio/video: timestamps (hh:mm:ss per segment) in the .md plus a .srt subtitle file next to it",
         ),
     ] = False,
+    allow_empty: Annotated[
+        bool,
+        typer.Option(
+            "--allow-empty",
+            help="A recording without speech is not an error: exit 0, nothing written, empty stdout under --text",
+        ),
+    ] = False,
 ) -> None:
     """Transcribe each audio/video to a markdown file (local PDFs extracted to text)."""
     say = err if json_out or text else out
@@ -1733,6 +1753,7 @@ def transcribe(
         providers=providers,
         provider=providers[0],
         vad=vad,
+        allow_empty=allow_empty,
     )
 
     if dry_run:
@@ -1805,7 +1826,7 @@ def transcribe(
     errors = [r for r in results if r.status == _ERROR]
 
     for r in ok:
-        say.print(f"[green]✓[/] {r.path.name} → {Path(r.detail)}")
+        say.print(f"[green]✓[/] {r.path.name} → {Path(r.detail)}" if r.detail else f"[green]✓[/] {r.path.name}: no speech, nothing written")
     for r in skipped:
         say.print(f"[dim]→ saltado (ya existe): {r.path.name}[/]")
     for r in locked:
@@ -1813,7 +1834,7 @@ def transcribe(
     for r in errors:
         err.print(f"[red]✗ {r.path.name}: {r.detail}[/]")
     for r in ok + skipped:
-        if text:  # the ledger body is what _completed_output also reads
+        if text and r.detail:  # the ledger body is what _completed_output also reads
             sys.stdout.write(Path(r.detail).read_text(encoding="utf-8").partition("\n---\n")[2].strip() + "\n")
     if ignored:
         say.print(

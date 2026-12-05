@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Gemini never sleeps to retry a piece. The 30 s and 2 min backoffs are gone: a 5xx, an invalid answer or a request not answered in `10 + seconds/2` s (at most 300) steps down to the next model at once, a late answer also cools that model on every key for 1 h (`slow` in `gemini-keys.json`), and the last model's failure sends the piece to the next provider. Measured on a 23 s clip: the big models took 80-200 s for the same answer the lite ones gave in 1.5 s.
+- Gemini HTTP 404 (model missing for a key) cools that key and model until midnight Pacific and moves on, instead of ending the whole Gemini chain.
+- Non-speech tags are removed in any case, including `[beep]`, `[Beep]` and `(pitido)`; brackets with other words stay.
+- `--allow-empty`: a recording without speech exits 0 with nothing written (empty stdout under `--text`) instead of exit 1. README: use `--out` on a private temporary directory to keep the Markdown of a private recording out of the data directory.
+- Tests: only `CLOUDFLARE_API_TOKEN` set sends nothing to Cloudflare; the self-check passes with `TRANSCRIBE_GROQ_KEYS` set.
+
 - Generate the command reference from CLI help and use synthetic examples.
 - Gemini model chain: `TRANSCRIBE_GEMINI_MODELS` (`model[:rpm],...`, best first) replaces the single model; each piece uses the best model that any key can still serve before stepping down, cool-downs (429, retryDelay, 401/403) are kept per key and model in `gemini-keys.json` (`KEY:MODEL`, old plain entries are ignored), and requests of one key to one model are spaced by 60/rpm. `--model` replaces the chain.
 - `--lang` takes a comma list (`es,ro`): Gemini is told the speakers mix those languages; Groq, Cloudflare and the local engine auto-detect.
