@@ -842,6 +842,16 @@ def test_gemini_comma_languages_become_a_mixed_speech_hint(gem, capsys, lang):
     assert gem.mod._gemini_language_hint("es,ro,en").startswith(" Speakers use es, ro and en ")
 
 
+def test_transcribe_lang_is_the_default_hint_and_the_flag_overrides_it(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_LANG", "es,ro")
+    assert gem(str(gem.tone), "--json") == 0
+    capsys.readouterr()
+    assert "Speakers use es and ro" in gem.gem_calls[0][1]["contents"][0]["parts"][1]["text"]
+    assert gem(str(gem.tone), "--json", "-l", "en", "--force") == 0
+    capsys.readouterr()
+    assert "The language is en." in gem.gem_calls[1][1]["contents"][0]["parts"][1]["text"]
+
+
 def test_comma_languages_are_left_to_auto_detect_by_the_other_engines(cli, capsys, monkeypatch):
     assert cli(str(cli.tone), "--json", "-l", "es,ro", "--dry-run") == 0
     request = envelope(capsys)["data"]["files"][0]["provider_request"]

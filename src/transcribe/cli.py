@@ -1634,7 +1634,7 @@ def _doctor() -> dict[str, Any]:
 def transcribe(
     paths: Annotated[list[Path], typer.Argument(help="Audio/video/PDF files or folders")],
     lang: Annotated[
-        str, typer.Option("--lang", "-l", help="ISO language hint, e.g. es/ro/en; a comma list (es,ro) for speakers who mix them (Gemini hint; others auto-detect)")
+        str, typer.Option("--lang", "-l", help="ISO language hint, e.g. es/ro/en; a comma list (es,ro) for speakers who mix them (Gemini hint; others auto-detect). Default: TRANSCRIBE_LANG")
     ] = "",
     context: Annotated[
         str, typer.Option("--context", "-c", help="Names/jargon to bias spelling (≤224 tok)")
@@ -1725,7 +1725,7 @@ def transcribe(
         raise typer.Exit(2)
 
     opts = TranscribeOptions(
-        language=",".join(p.strip() for p in lang.split(",") if p.strip()) or None,  # "es, ro" -> "es,ro"
+        language=",".join(p.strip() for p in (lang or optional_text("TRANSCRIBE_LANG") or "").split(",") if p.strip()) or None,  # "es, ro" -> "es,ro"
         prompt=context or None,
         model=model,
         timestamps=timestamps,

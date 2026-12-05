@@ -71,6 +71,8 @@ resolved paths.
   `TRANSCRIBE_GEMINI_MODELS` lists the models best first (`model[:rpm]`,
   default 5 requests a minute); a piece uses the best model that some key
   can still serve, and limits are tracked per key and model.
+- `TRANSCRIBE_LANG` sets the language hint for runs without `--lang`; it
+  takes the same comma list (`es,ro`).
 
 Output and locks use the XDG data and cache directories. The spend ledger
 and cooldowns use the XDG state directory. Review the JSON billing status
@@ -107,7 +109,7 @@ PDF extraction.
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
 │ --lang        -l      <str>               ISO language hint, e.g. es/ro/en; a comma list (es,ro) │
 │                                           for speakers who mix them (Gemini hint; others         │
-│                                           auto-detect)                                           │
+│                                           auto-detect). Default: TRANSCRIBE_LANG                 │
 │ --context     -c      <str>               Names/jargon to bias spelling (≤224 tok)               │
 │ --provider            <str>               Comma list overriding TRANSCRIBE_PROVIDERS (default    │
 │                                           cloudflare,local): cloudflare, local, groq, gemini     │

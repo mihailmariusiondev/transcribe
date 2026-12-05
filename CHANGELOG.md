@@ -5,6 +5,7 @@
 - Generate the command reference from CLI help and use synthetic examples.
 - Gemini model chain: `TRANSCRIBE_GEMINI_MODELS` (`model[:rpm],...`, best first) replaces the single model; each piece uses the best model that any key can still serve before stepping down, cool-downs (429, retryDelay, 401/403) are kept per key and model in `gemini-keys.json` (`KEY:MODEL`, old plain entries are ignored), and requests of one key to one model are spaced by 60/rpm. `--model` replaces the chain.
 - `--lang` takes a comma list (`es,ro`): Gemini is told the speakers mix those languages; Groq, Cloudflare and the local engine auto-detect.
+- `TRANSCRIBE_LANG` (environment or config file) is the language hint when `--lang` is not given, with the same comma-list meaning.
 - Groq HTTP 400 `organization_restricted` cools the key for a day and rotates, like a refusal.
 
 - `gemini` provider (opt-in via `--provider gemini` or `TRANSCRIBE_PROVIDERS`), meant to be first in the chain: `gemini-3.5-flash-lite` on pieces of at most 600 s cut from the original audio without re-encoding, validated per piece (finishReason, stamps, loops), retried after 30 s and 2 min, then only the failed piece goes to the next provider. Keys rotate through `TRANSCRIBE_GEMINI_KEYS` with persistent cool-downs (`gemini-keys.json`); stamps and non-speech tags are removed unless `--timestamps`, which now works with Gemini. `doctor` lists `gemini_keys`. Replaces the whole-file request, which fabricated text after ~15 min.
