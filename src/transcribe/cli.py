@@ -85,9 +85,12 @@ _STAMP = re.compile(r"\[\s*(?:(\d{1,2}):)?(\d{1,3}):([0-5]\d)\s*\]")  # [mm:ss] 
 _NON_SPEECH = re.compile(  # the tags the model writes for what is not speech: [MUSIC], [Beep], <noise>, (pitido), (risas)...; a bracket holding other words is speech
     r"\[[A-Z][A-Z _-]*\]|(?i:[\[<(]\s*(?:music|musica|música|noise|silence|laughter|laughs|applause|inaudible|crosstalk|beep|bleep|bip|pitido|tone|tono|cough|tos|sigh|suspiro|ruido|risas|silencio|ininteligible|zgomot|sunet|muzică|muzica|râsete)(?:s|ing)?\s*[\]>)])"
 )
+_SILENT_PEAK_DB = -50  # a piece whose loudest sample is below this has no speech (digital silence measures -91): it is never sent. Peak, not RMS: a long piece with a few quiet words has a tiny RMS
+_PEAK = re.compile(r"max_volume:\s*(-inf|-?[\d.]+) dB")
 _GEMINI_PROMPT = (
     "Transcribe this entire recording verbatim, from the first second to the last, in the original language(s) as spoken. "
-    "Start a new line at least every 30 seconds with a timestamp [mm:ss]. Do not skip, summarize or translate anything; continue until the audio ends."
+    "Start a new line at least every 30 seconds with a timestamp [mm:ss]. Do not skip, summarize or translate anything; continue until the audio ends. "
+    "If there is no intelligible speech, output only [00:00]: never invent text for silence, music or noise."
 )
 
 
@@ -428,11 +431,21 @@ async def _gemini_slot(models: dict[str, int], *, patient: bool = False) -> tupl
         await asyncio.sleep(soon)
 
 
+async def _is_silent(path: Path) -> bool:
+    """True when the loudest sample of the decoded audio is below ``_SILENT_PEAK_DB``; an unreadable measurement counts as sound (the piece is sent)."""
+    _, stderr = await _run_ffmpeg(["ffmpeg", "-nostdin", "-i", str(path), "-af", "volumedetect", "-f", "null", "-"], time_limit=300, label="volumedetect")
+    found = _PEAK.search(stderr.decode(errors="replace"))
+    return bool(found) and float(found[1]) < _SILENT_PEAK_DB
+
+
 async def _gemini_piece_text(source: Path, start: float, end: float, suffix: str, mime: str, options: TranscribeOptions) -> tuple[str, str]:
     """One piece through Gemini: stamped text and the model that gave it. Never sleeps to retry: a 429 cools that key for that model and rotates, a refused key is retired for that model,
     a 404 cools the pair until midnight Pacific, an answer not in time cools the model on every key; any failure steps down to the next model, and the last one's is raised."""
     piece = await _cut_copy(source, start, end, suffix)
     try:
+        if await _is_silent(piece):
+            log.info("Gemini piece %.0f-%.0f s is silent: nothing sent", start, end)
+            return "", ""  # no text, no model: the Whisper engines and Gemini all invent sentences for silence
         audio = await asyncio.to_thread(piece.read_bytes)
     finally:
         await asyncio.to_thread(piece.unlink, missing_ok=True)
@@ -519,7 +532,7 @@ async def _gemini_pieces(
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
     text = "\n".join(part.strip() for part, _, _ in results if part.strip())
-    return text, ",".join(dict.fromkeys(r[1] for r in results)), ",".join(dict.fromkeys(r[2] for r in results))
+    return text, ",".join(dict.fromkeys(r[1] for r in results)), ",".join(dict.fromkeys(r[2] for r in results if r[2]))
 
 
 class _LocalGate:

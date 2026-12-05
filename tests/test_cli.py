@@ -1095,6 +1095,25 @@ def test_empty_transcription_fails_unless_allow_empty_and_text_goes_to_the_named
     assert capsys.readouterr().out == "hola gemini\n" and [f.name for f in private.glob("*.md")] and not list((gem.home / "data").rglob("*.md"))  # speech still printed, the .md only in --out
 
 
+def test_a_silent_piece_is_never_sent_but_a_quiet_one_with_sound_is(gem, capsys):
+    def wav(name, source):
+        path = gem.home / name
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", source, str(path)], check=True)
+        return path
+
+    silent = wav("silent.wav", "anullsrc=r=16000:cl=mono:d=2")
+    assert gem(str(silent), "--text", "--allow-empty", "--out", str(gem.home / "o")) == 0
+    assert capsys.readouterr().out == "" and gem.gem_calls == []  # no request, no fallback engine either
+    assert gem(str(silent), "--json", "--out", str(gem.home / "o")) == 1
+    assert envelope(capsys)["error"]["message"].startswith("1 of 1 file(s) failed") and gem.gem_calls == []
+    faint = wav("faint.wav", "sine=d=2,volume=-30dB")  # peak near -48 dBFS
+    quiet = wav("quiet.wav", "sine=d=2,volume=-20dB")  # peak near -38 dBFS: a quiet speaker
+    assert gem(str(quiet), "--json", "--out", str(gem.home / "o")) == 0 and len(gem.gem_calls) == 1
+    assert "no intelligible speech" in gem.gem_calls[0][1]["contents"][0]["parts"][1]["text"]
+    assert gem(str(faint), "--json", "--out", str(gem.home / "o")) == 0 and len(gem.gem_calls) == 2  # still above the gate
+    capsys.readouterr()
+
+
 def test_gemini_codec_it_cannot_copy_goes_to_local_without_a_request(gem, capsys):
     odd = gem.home / "odd.wav"
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=2", "-c:a", "adpcm_ima_wav", str(odd)], check=True)
