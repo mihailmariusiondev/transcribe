@@ -8,6 +8,7 @@
 - Gemini HTTP 404 (model missing for a key) cools that key and model until midnight Pacific and moves on, instead of ending the whole Gemini chain.
 - Non-speech tags are removed in any case, including `[beep]`, `[Beep]` and `(pitido)`; brackets with other words stay.
 - `--allow-empty`: a recording without speech exits 0 with nothing written (empty stdout under `--text`) instead of exit 1. README: use `--out` on a private temporary directory to keep the Markdown of a private recording out of the data directory.
+- A file whose per-file lock another process holds now fails (exit 1, `retryable: true` in `--json`, nothing on stdout) instead of exiting 0 with no output; a caller using `--allow-empty` read that as a silent recording and kept an empty transcript. The `locked` count is gone from `--json`.
 - Tests: only `CLOUDFLARE_API_TOKEN` set sends nothing to Cloudflare; the self-check passes with `TRANSCRIBE_GROQ_KEYS` set.
 
 - Generate the command reference from CLI help and use synthetic examples.

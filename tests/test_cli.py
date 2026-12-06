@@ -1,5 +1,7 @@
 """Offline tests: Groq is faked, sockets are blocked by pytest-socket (--disable-socket). Needs ffmpeg/ffprobe."""
 import base64
+import fcntl
+import hashlib
 import importlib
 import json
 import pathlib
@@ -1093,6 +1095,18 @@ def test_empty_transcription_fails_unless_allow_empty_and_text_goes_to_the_named
     gem.gem_state["generate"] = gemini_reply("[00:00] hola gemini")
     assert gem(str(gem.tone), "--text", "--allow-empty", "--out", str(private), "--force") == 0
     assert capsys.readouterr().out == "hola gemini\n" and [f.name for f in private.glob("*.md")] and not list((gem.home / "data").rglob("*.md"))  # speech still printed, the .md only in --out
+
+
+def test_a_file_whose_lock_another_process_holds_fails_with_no_output_even_with_allow_empty(gem, capsys):
+    ident = gem.mod.output_id(gem.tone, hashlib.sha256(gem.tone.read_bytes()).hexdigest())
+    lock = gem.mod.CACHE_DIR / "locks" / f"{ident}.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)  # a second open file description, as another process's lock would be
+        assert gem(str(gem.tone), "--text", "--allow-empty", "--out", str(gem.home / "o")) == 1
+        assert capsys.readouterr().out == "" and gem.gem_calls == []
+        assert gem(str(gem.tone), "--json", "--out", str(gem.home / "o")) == 1
+        assert envelope(capsys)["error"]["retryable"] is True
 
 
 def test_a_silent_piece_is_never_sent_but_a_quiet_one_with_sound_is(gem, capsys):

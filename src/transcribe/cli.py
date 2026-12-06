@@ -168,7 +168,6 @@ _TRANSCRIBE_ERRORS: tuple[type[BaseException], ...] = (
 
 _OK = "ok"
 _SKIPPED = "skipped"
-_LOCKED = "locked"
 _ERROR = "error"
 
 app = typer.Typer(
@@ -1145,7 +1144,7 @@ def write_ledger_md_verified(destination: Path, meta: LedgerMeta, text: str) -> 
 @dataclass
 class _Result:
     path: Path
-    status: str  # "ok" | "skipped" | "locked" | "error"
+    status: str  # "ok" | "skipped" | "error"
     detail: str = ""
     code: int = 1  # exit code of an error: 1 local, else the ProviderError's
     kind: str = "local"
@@ -1359,7 +1358,7 @@ async def _transcribe_one(
                 CACHE_DIR / "locks" / f"{ident}.lock", blocking=False
             ) as acquired:
                 if not acquired:
-                    return _Result(src, _LOCKED, str(dest))
+                    return _Result(src, _ERROR, "running in another process: no output, rerun later")  # an empty result here would be stored as a finished transcript
                 # Re-check under the lock: another process may have written meanwhile.
                 if not force and await asyncio.to_thread(
                     _completed_output, dest, src, digest, opts
@@ -1845,15 +1844,12 @@ def transcribe(
 
     ok = [r for r in results if r.status == _OK]
     skipped = [r for r in results if r.status == _SKIPPED]
-    locked = [r for r in results if r.status == _LOCKED]
     errors = [r for r in results if r.status == _ERROR]
 
     for r in ok:
         say.print(f"[green]✓[/] {r.path.name} → {Path(r.detail)}" if r.detail else f"[green]✓[/] {r.path.name}: no speech, nothing written")
     for r in skipped:
         say.print(f"[dim]→ saltado (ya existe): {r.path.name}[/]")
-    for r in locked:
-        say.print(f"[yellow]Running in another process; skipped: {r.path.name}[/]")
     for r in errors:
         err.print(f"[red]✗ {r.path.name}: {r.detail}[/]")
     for r in ok + skipped:
@@ -1865,8 +1861,7 @@ def transcribe(
         )
 
     say.print(
-        f"\nResumen: {len(ok)} ok · {len(skipped)} saltados · "
-        f"{len(locked)} en curso · {len(errors)} errores"
+        f"\nResumen: {len(ok)} ok · {len(skipped)} saltados · {len(errors)} errores"
     )
     # The worst error decides: blocked (5) > auth (3) > upstream (4) > local (1).
     code = next((c for c in (5, 3, 4, 1) if any(r.code == c for r in errors)), 1) if errors else 0
@@ -1885,7 +1880,7 @@ def transcribe(
                 for r in results
             ],
             "ignored": len(ignored),
-            "counts": {"ok": len(ok), "skipped": len(skipped), "locked": len(locked), "error": len(errors)},
+            "counts": {"ok": len(ok), "skipped": len(skipped), "error": len(errors)},
         }
         failure = _error(
             "files_failed" if code == 1 else worst.kind,
