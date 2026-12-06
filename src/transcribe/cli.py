@@ -380,6 +380,11 @@ def _gemini_text(body: dict[str, Any], seconds: float) -> str:
     return text
 
 
+def _words_only(text: str, *, timestamps: bool) -> str:
+    """The spoken column of ``start<TAB>end<TAB>text`` rows (timestamps), else ``text``: the numbers must not count as words."""
+    return "\n".join(row.split("\t", 2)[-1] for row in text.splitlines()) if timestamps else text
+
+
 def _gemini_output(text: str, seconds: float, *, timestamps: bool) -> str:
     """Plain lines without stamps or non-speech tags, or (timestamps) ``start<TAB>end<TAB>text`` rows in seconds from the piece start; words are never touched."""
     rows, now = [], 0
@@ -544,7 +549,7 @@ async def _gemini_piece(  # noqa: PLR0913
                 except _TRANSCRIBE_ERRORS as exc:
                     verdict += f", the second opinion failed ({type(exc).__name__} kind={getattr(exc, 'kind', None)} billed={getattr(exc, 'billed', None)})"
                 else:
-                    if _is_speech(heard[0]):
+                    if _is_speech(_words_only(heard[0], timestamps=options.timestamps)):
                         (text, name, model), verdict = heard, f"second opinion from {heard[1]} kept"
                     else:
                         verdict += ", the second opinion has no real words"

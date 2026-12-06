@@ -1267,3 +1267,9 @@ def test_config_example_uses_supported_defaults(tmp_path, monkeypatch):
         "TRANSCRIBE_PROVIDERS": "cloudflare,local",
         "TRANSCRIBE_CF_MONTHLY_CAP_USD": "0",
     }
+
+
+@pytest.mark.parametrize("rows", ["0.000\t1.500\tThank you.", "0.000\t2.000\t.", "0.000\t1.000\tMusic\n1.000\t2.000\tGracias."])
+def test_timed_junk_is_not_speech_because_of_its_numbers(cli, rows):
+    assert not cli.mod._is_speech(cli.mod._words_only(rows, timestamps=True))
+    assert cli.mod._is_speech(cli.mod._words_only("0.000\t1.500\tHola, buenas tardes.", timestamps=True))
