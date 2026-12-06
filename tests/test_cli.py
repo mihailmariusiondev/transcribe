@@ -1082,7 +1082,8 @@ def test_gemini_one_bad_piece_alone_goes_down_the_chain_and_both_engines_are_nam
     assert "- **Provider**: gemini,local" in text and "- **Model**: gemini-3.5-flash-lite,local-command" in text and text.rstrip().endswith("alfa\nhola local")
 
 
-def test_empty_transcription_fails_unless_allow_empty_and_text_goes_to_the_named_directory_only(gem, capsys):
+def test_empty_transcription_fails_unless_allow_empty_and_text_goes_to_the_named_directory_only(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")  # no second opinion: the local engine would write "hola local"
     gem.gem_state["generate"] = gemini_reply("[00:00] [MUSIC]")  # a beep: stamps and a tag, no words
     private = gem.home / "private"
     assert gem(str(gem.tone), "--text", "--out", str(private)) == 1
@@ -1095,6 +1096,37 @@ def test_empty_transcription_fails_unless_allow_empty_and_text_goes_to_the_named
     gem.gem_state["generate"] = gemini_reply("[00:00] hola gemini")
     assert gem(str(gem.tone), "--text", "--allow-empty", "--out", str(private), "--force") == 0
     assert capsys.readouterr().out == "hola gemini\n" and [f.name for f in private.glob("*.md")] and not list((gem.home / "data").rglob("*.md"))  # speech still printed, the .md only in --out
+
+
+@pytest.mark.parametrize(("engine", "kept"), [
+    ("pathlib.Path(sys.argv[2]).write_text('lo que se oye de verdad')", "lo que se oye de verdad"),
+    ("pathlib.Path(sys.argv[2]).write_text('[00:00] Gracias por ver el vídeo')", None),  # a Whisper invention: the piece stays empty
+    ("sys.exit(3)", None),  # the second opinion fails: empty, not a failed run
+])
+def test_a_piece_with_sound_that_gemini_calls_wordless_asks_the_rest_of_the_chain(gem, capsys, engine, kept):
+    (gem.home / "engine.py").write_text(f"import sys, pathlib\n{engine}\n")
+    gem.gem_state["generate"] = gemini_reply("[00:00]")  # the prompt's "no intelligible speech" answer, on a sine that has sound
+    assert gem(str(gem.tone), "--text", "--allow-empty", "--out", str(gem.home / "o")) == 0
+    assert capsys.readouterr().out == (f"{kept}\n" if kept else "") and len(gem.gem_calls) == 1
+
+
+def test_gemini_alone_keeps_a_wordless_piece_empty_and_a_silent_piece_never_asks_the_rest(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
+    gem.gem_state["generate"] = gemini_reply("[00:00]")
+    assert gem(str(gem.tone), "--text", "--allow-empty", "--out", str(gem.home / "o")) == 0 and capsys.readouterr().out == ""
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini,local")
+    silent = gem.home / "silent.wav"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=2", str(silent)], check=True)
+    assert gem(str(silent), "--text", "--allow-empty", "--out", str(gem.home / "o")) == 0 and capsys.readouterr().out == ""  # "hola local" is never asked for
+
+
+@pytest.mark.parametrize(("text", "invented"), [
+    ("[00:00] Gracias por ver", True), ("¡SUSCRÍBETE!", True), ("Subtítulos realizados por la comunidad de Amara.org", True), ("Nu uitați să vă abonați la canal", True),
+    ("Thanks for watching", True), ("Субтитры сделал DimaTorzok", True),
+    ("Hola, ¿qué tal? Te llamo por lo del pedido.", False), ("Gracias. Gracias. Gracias. Gracias.", False), ("", False),
+])
+def test_invented_matches_the_listed_whisper_phrases_only(cli, text, invented):
+    assert cli.mod._invented(text) is invented
 
 
 def test_a_file_whose_lock_another_process_holds_fails_with_no_output_even_with_allow_empty(gem, capsys):

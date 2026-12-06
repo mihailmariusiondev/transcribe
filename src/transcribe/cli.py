@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 from typing import TYPE_CHECKING, Annotated, Any
+import unicodedata
 import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo
@@ -86,6 +87,13 @@ _NON_SPEECH = re.compile(  # the tags the model writes for what is not speech: [
     r"\[[A-Z][A-Z _-]*\]|(?i:[\[<(]\s*(?:music|musica|música|noise|silence|laughter|laughs|applause|inaudible|crosstalk|beep|bleep|bip|pitido|tone|tono|cough|tos|sigh|suspiro|ruido|risas|silencio|ininteligible|zgomot|sunet|muzică|muzica|râsete)(?:s|ing)?\s*[\]>)])"
 )
 _SILENT_PEAK_DB = -50  # a piece whose loudest sample is below this has no speech (digital silence measures -91): it is never sent. Peak, not RMS: a long piece with a few quiet words has a tiny RMS
+# Phrases Whisper invents on quiet audio, from the Grabador app's list (lowercase, no accents, matched on text normalised by _invented): add a new one here when it shows up
+_HALLUCINATIONS = (
+    "nu uitati sa va abonati", "multumesc pentru vizionare", "multumim pentru vizionare", "subtitrare", "subtitrari", "traducerea si adaptarea",
+    "субтитры", "спасибо за просмотр", "продолжение следует",
+    "gracias por ver", "gracias por vernos", "suscribete", "no olvides suscribirte", "subtitulos realizados por", "subtitulado por", "amara.org",
+    "thanks for watching", "thank you for watching", "subscribe to the channel", "please subscribe", "subtitles by",
+)
 _PEAK = re.compile(r"max_volume:\s*(-inf|-?[\d.]+) dB")
 _GEMINI_PROMPT = (
     "Transcribe this entire recording verbatim, from the first second to the last, in the original language(s) as spoken. "
@@ -347,6 +355,13 @@ def _gemini_problem(text: str, finish: str | None, seconds: float) -> str | None
     return None
 
 
+def _invented(text: str) -> bool:
+    """True when ``text`` holds a listed Whisper phrase. Advisory like the app's: a real call can say these words; a repeated short sentence is not a cue."""
+    plain = unicodedata.normalize("NFD", _STAMP.sub("", text).lower())
+    kept = "".join(c if c.isalnum() or c == "." else " " for c in plain if not unicodedata.category(c).startswith("M"))
+    return any(phrase in " ".join(kept.split()) for phrase in _HALLUCINATIONS)
+
+
 def _gemini_text(body: dict[str, Any], seconds: float) -> str:
     """The transcript of a generateContent reply (stamps and tags still in), or a ProviderError when the model blocked it or it fails _gemini_problem."""
     candidates = body.get("candidates")
@@ -483,11 +498,26 @@ async def _gemini_piece_text(source: Path, start: float, end: float, suffix: str
                     raise
 
 
+async def _piece_via_rest(
+    source: Path, get_flac: Callable[[], Awaitable[Path]], window: tuple[float, float], rest: tuple[str, ...], options: TranscribeOptions
+) -> tuple[str, str, str]:
+    """The piece alone through ``rest``: text, provider and model."""
+    piece = await _cut(await get_flac(), *window)
+
+    async def piece_flac() -> Path:
+        return piece
+
+    try:
+        return await _run_chain(source, piece_flac, rest, options)
+    finally:
+        await asyncio.to_thread(piece.unlink, missing_ok=True)
+
+
 async def _gemini_piece(  # noqa: PLR0913
     source: Path, get_flac: Callable[[], Awaitable[Path]], window: tuple[float, float], label: str, codec: tuple[str, str],
     options: TranscribeOptions, rest: tuple[str, ...], gate: asyncio.Semaphore,
 ) -> tuple[str, str, str]:
-    """One piece: text on the whole recording's clock, provider and model. A piece Gemini fails goes down ``rest`` alone."""
+    """One piece: text on the whole recording's clock, provider and model. A piece Gemini fails goes down ``rest`` alone, and so does one with sound that Gemini says has no words (a second opinion)."""
     start, end = window
     async with gate:
         try:
@@ -497,18 +527,24 @@ async def _gemini_piece(  # noqa: PLR0913
             if not rest:
                 raise
             log.warning("[CORE] piece %s: gemini failed (%s), falling back to %s", label, exc, ",".join(rest))
-            piece = await _cut(await get_flac(), start, end)
-
-            async def piece_flac() -> Path:
-                return piece
-
             try:
-                text, name, model = await _run_chain(source, piece_flac, rest, options)
+                text, name, model = await _piece_via_rest(source, get_flac, window, rest, options)
             except _TRANSCRIBE_ERRORS as fallback:
                 fallback.args = (f"gemini: {exc} | {fallback}",)
                 raise
-            finally:
-                await asyncio.to_thread(piece.unlink, missing_ok=True)
+        else:
+            if model and rest and not text.strip():  # model is "" for a silent piece, which stays empty; the app's rule: Whisper's text counts only when it is not an invented phrase
+                verdict = "kept empty"
+                try:
+                    heard = await _piece_via_rest(source, get_flac, window, rest, options)
+                except _TRANSCRIBE_ERRORS as exc:
+                    verdict += f", the second opinion failed ({type(exc).__name__})"
+                else:
+                    if not heard[0].strip() or _invented(heard[0]):
+                        verdict += ", the second opinion was empty or looks invented"
+                    else:
+                        (text, name, model), verdict = heard, f"second opinion from {heard[1]} kept"
+                log.info("[CORE] piece %s: gemini heard no words, %s", label, verdict)
         log.info("[CORE] piece %s (%.0f-%.0f s): %s", label, start, end, name)
         return (_shift_tsv(text, start) if options.timestamps else text), name, model
 
