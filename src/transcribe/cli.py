@@ -94,6 +94,7 @@ _HALLUCINATIONS = (
     "gracias por ver", "gracias por vernos", "suscribete", "no olvides suscribirte", "subtitulos realizados por", "subtitulado por", "amara.org",
     "thanks for watching", "thank you for watching", "subscribe to the channel", "please subscribe", "subtitles by",
 )
+_GENERIC = frozenset({"thank", "you", "i", "m", "sorry", "music", "gracias", "si", "ok"})  # the short words Whisper writes for noise (normalised, "I'm sorry" is i m sorry)
 _PEAK = re.compile(r"max_volume:\s*(-inf|-?[\d.]+) dB")
 _GEMINI_PROMPT = (
     "Transcribe this entire recording verbatim, from the first second to the last, in the original language(s) as spoken. "
@@ -355,11 +356,12 @@ def _gemini_problem(text: str, finish: str | None, seconds: float) -> str | None
     return None
 
 
-def _invented(text: str) -> bool:
-    """True when ``text`` holds a listed Whisper phrase. Advisory like the app's: a real call can say these words; a repeated short sentence is not a cue."""
+def _is_speech(text: str) -> bool:
+    """True when a second opinion reads as speech: no listed Whisper phrase and at least 2 words outside ``_GENERIC``. Whisper invents ".", "Thank you.", "Music", "Sí. Gracias." on noise; advisory like the app's list, so a real one-word answer is lost too."""
     plain = unicodedata.normalize("NFD", _STAMP.sub("", text).lower())
-    kept = "".join(c if c.isalnum() or c == "." else " " for c in plain if not unicodedata.category(c).startswith("M"))
-    return any(phrase in " ".join(kept.split()) for phrase in _HALLUCINATIONS)
+    plain = " ".join("".join(c if c.isalnum() or c == "." else " " for c in plain if not unicodedata.category(c).startswith("M")).split())
+    words = [w for w in (w.strip(".") for w in plain.split()) if w and w not in _GENERIC]
+    return len(words) >= 2 and not any(phrase in plain for phrase in _HALLUCINATIONS)  # noqa: PLR2004
 
 
 def _gemini_text(body: dict[str, Any], seconds: float) -> str:
@@ -533,17 +535,19 @@ async def _gemini_piece(  # noqa: PLR0913
                 fallback.args = (f"gemini: {exc} | {fallback}",)
                 raise
         else:
-            if model and rest and not text.strip():  # model is "" for a silent piece, which stays empty; the app's rule: Whisper's text counts only when it is not an invented phrase
+            # model is "" for a silent piece, which stays empty. The local engine is left out: too slow for a long run (a caller's time limit) and its errors are not covered by the phrase list
+            asked = tuple(p for p in rest if p != PROVIDER_LOCAL)
+            if model and asked and not text.strip():
                 verdict = "kept empty"
-                try:
-                    heard = await _piece_via_rest(source, get_flac, window, rest, options)
+                try:  # vad: Cloudflare drops what is not speech before it can invent words for it
+                    heard = await _piece_via_rest(source, get_flac, window, asked, replace(options, vad=True))
                 except _TRANSCRIBE_ERRORS as exc:
-                    verdict += f", the second opinion failed ({type(exc).__name__})"
+                    verdict += f", the second opinion failed ({type(exc).__name__} kind={getattr(exc, 'kind', None)} billed={getattr(exc, 'billed', None)})"
                 else:
-                    if not heard[0].strip() or _invented(heard[0]):
-                        verdict += ", the second opinion was empty or looks invented"
-                    else:
+                    if _is_speech(heard[0]):
                         (text, name, model), verdict = heard, f"second opinion from {heard[1]} kept"
+                    else:
+                        verdict += ", the second opinion has no real words"
                 log.info("[CORE] piece %s: gemini heard no words, %s", label, verdict)
         log.info("[CORE] piece %s (%.0f-%.0f s): %s", label, start, end, name)
         return (_shift_tsv(text, start) if options.timestamps else text), name, model

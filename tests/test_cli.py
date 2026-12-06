@@ -1098,35 +1098,71 @@ def test_empty_transcription_fails_unless_allow_empty_and_text_goes_to_the_named
     assert capsys.readouterr().out == "hola gemini\n" and [f.name for f in private.glob("*.md")] and not list((gem.home / "data").rglob("*.md"))  # speech still printed, the .md only in --out
 
 
-@pytest.mark.parametrize(("engine", "kept"), [
-    ("pathlib.Path(sys.argv[2]).write_text('lo que se oye de verdad')", "lo que se oye de verdad"),
-    ("pathlib.Path(sys.argv[2]).write_text('[00:00] Gracias por ver el vídeo')", None),  # a Whisper invention: the piece stays empty
-    ("sys.exit(3)", None),  # the second opinion fails: empty, not a failed run
-])
-def test_a_piece_with_sound_that_gemini_calls_wordless_asks_the_rest_of_the_chain(gem, capsys, engine, kept):
-    (gem.home / "engine.py").write_text(f"import sys, pathlib\n{engine}\n")
-    gem.gem_state["generate"] = gemini_reply("[00:00]")  # the prompt's "no intelligible speech" answer, on a sine that has sound
+@pytest.fixture
+def second(gem, monkeypatch):
+    """Gemini says [00:00] on a sine that has sound; Cloudflare (faked, replies in second.cf_reply) is the second opinion, the local engine only writes 'hola local'."""
+    for name, value in (("CLOUDFLARE_WORKERS_AI_TOKEN", "CF_CANARY"), ("CLOUDFLARE_ACCOUNT_ID", "acct")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini,cloudflare,local")
+    gem.gem_state["generate"] = gemini_reply("[00:00]")  # the prompt's "no intelligible speech" answer
+    calls, reply = [], {"value": (200, {"success": True, "result": {"text": "", "usage": {"neurons": 5.0}}})}
+
+    def post(model, payload, credentials):
+        calls.append(payload)
+        return reply["value"]
+
+    monkeypatch.setattr(gem.mod, "_cf_post", post)
+    gem.cf_calls, gem.cf_reply = calls, reply
+    return gem
+
+
+def ask_second(second, capsys, text, *flags):
+    second.cf_reply["value"] = (200, {"success": True, "result": {"text": text, "usage": {"neurons": 5.0}}})
+    assert second(str(second.tone), "--text", "--allow-empty", "--out", str(second.home / "o"), *flags) == 0
+    assert len(second.gem_calls) == 1 and len(second.cf_calls) == 1 and second.cf_calls[0]["vad_filter"] is True  # asked once, with the voice filter
+    return capsys.readouterr().out
+
+
+def test_a_wordless_piece_with_sound_keeps_a_real_second_opinion(second, capsys):
+    assert ask_second(second, capsys, "Hola, buenas tardes.") == "Hola, buenas tardes.\n"
+
+
+@pytest.mark.parametrize("junk", [".", "Thank you.", "Music", "Sí. Gracias.", "I'm sorry.", "笑", "[00:00] Gracias por ver el vídeo", "Subtítulos realizados por la comunidad de Amara.org"])
+def test_a_wordless_piece_with_sound_stays_empty_on_whisper_junk(second, capsys, junk):
+    assert ask_second(second, capsys, junk) == ""
+
+
+def test_a_wordless_piece_stays_empty_when_the_second_opinion_fails_and_the_local_engine_is_never_asked(second, capsys, caplog):
+    second.cf_reply["value"] = (401, {"success": False, "errors": [{"code": 10000, "message": "Authentication error CF_CANARY"}]})
+    with caplog.at_level("INFO"):
+        assert second(str(second.tone), "--text", "--allow-empty", "--out", str(second.home / "o")) == 0
+    assert capsys.readouterr().out == ""  # not "hola local": the chain's local step is skipped for a second opinion
+    assert "the second opinion failed (ProviderError kind=" in caplog.text and "billed=" in caplog.text and "CF_CANARY" not in caplog.text
+
+
+def test_a_wordless_piece_asks_nobody_when_only_the_local_engine_follows_gemini(gem, capsys):
+    gem.gem_state["generate"] = gemini_reply("[00:00]")  # chain gemini,local
     assert gem(str(gem.tone), "--text", "--allow-empty", "--out", str(gem.home / "o")) == 0
-    assert capsys.readouterr().out == (f"{kept}\n" if kept else "") and len(gem.gem_calls) == 1
+    assert capsys.readouterr().out == "" and len(gem.gem_calls) == 1
 
 
-def test_gemini_alone_keeps_a_wordless_piece_empty_and_a_silent_piece_never_asks_the_rest(gem, capsys, monkeypatch):
+def test_gemini_alone_keeps_a_wordless_piece_empty_and_a_silent_piece_never_asks_the_rest(second, capsys, monkeypatch):
     monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
-    gem.gem_state["generate"] = gemini_reply("[00:00]")
-    assert gem(str(gem.tone), "--text", "--allow-empty", "--out", str(gem.home / "o")) == 0 and capsys.readouterr().out == ""
-    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini,local")
-    silent = gem.home / "silent.wav"
+    assert second(str(second.tone), "--text", "--allow-empty", "--out", str(second.home / "o")) == 0 and capsys.readouterr().out == ""
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini,cloudflare")
+    silent = second.home / "silent.wav"
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=2", str(silent)], check=True)
-    assert gem(str(silent), "--text", "--allow-empty", "--out", str(gem.home / "o")) == 0 and capsys.readouterr().out == ""  # "hola local" is never asked for
+    assert second(str(silent), "--text", "--allow-empty", "--out", str(second.home / "o")) == 0 and capsys.readouterr().out == ""
+    assert second.cf_calls == []
 
 
-@pytest.mark.parametrize(("text", "invented"), [
-    ("[00:00] Gracias por ver", True), ("¡SUSCRÍBETE!", True), ("Subtítulos realizados por la comunidad de Amara.org", True), ("Nu uitați să vă abonați la canal", True),
-    ("Thanks for watching", True), ("Субтитры сделал DimaTorzok", True),
-    ("Hola, ¿qué tal? Te llamo por lo del pedido.", False), ("Gracias. Gracias. Gracias. Gracias.", False), ("", False),
+@pytest.mark.parametrize(("text", "speech"), [
+    ("Hola, ¿qué tal? Te llamo por lo del pedido.", True), ("Hola, buenas.", True), ("[00:10] Sí, claro que sí", True),
+    ("", False), (".", False), ("Thank you.", False), ("Thank you. Thank you.", False), ("I'm sorry.", False), ("Gracias. Gracias. Gracias. Gracias.", False), ("笑", False), ("Hola", False),
+    ("Thanks for watching this one", False), ("¡SUSCRÍBETE! y dale a me gusta", False), ("Nu uitați să vă abonați la canal", False), ("Субтитры сделал DimaTorzok", False),
 ])
-def test_invented_matches_the_listed_whisper_phrases_only(cli, text, invented):
-    assert cli.mod._invented(text) is invented
+def test_is_speech_wants_two_real_words_and_no_listed_phrase(cli, text, speech):
+    assert cli.mod._is_speech(text) is speech
 
 
 def test_a_file_whose_lock_another_process_holds_fails_with_no_output_even_with_allow_empty(gem, capsys):
