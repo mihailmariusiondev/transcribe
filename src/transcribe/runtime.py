@@ -82,6 +82,9 @@ def gemini_models(only: str | None = None) -> dict[str, int]:
         model, _, rpm = item.strip().partition(":")
         if model:
             chain.setdefault(model, int(rpm) if rpm.strip().isdigit() and int(rpm) > 0 else _GEMINI_DEFAULT_RPM)
+    if not chain and not only:
+        message = "TRANSCRIBE_GEMINI_MODELS names no model"
+        raise ValueError(message)
     return {only: chain.get(only, _GEMINI_DEFAULT_RPM)} if only else chain
 
 

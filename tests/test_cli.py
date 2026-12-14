@@ -1013,10 +1013,65 @@ def test_a_longer_cooldown_keeps_its_reason(gem):
     assert [r["reason"] for r in keys.status("gemini", "m") if r["name"] == "GEMINI_API_KEY"] == ["slow"]
 
 
-def test_gemini_request_deadline_is_the_audio_length_between_5_and_30_minutes(gem, capsys):
+def test_gemini_request_deadline_is_twice_the_audio_length_between_1_and_30_minutes(gem, capsys):
     assert gem(str(gem.tone), "--json") == 0  # 2 s of audio
     capsys.readouterr()
-    assert gem.gem_timeouts == [300]
+    long = gem.home / "long200.wav"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=200", "-ar", "8000", str(long)], check=True)
+    assert gem(str(long), "--json") == 0
+    capsys.readouterr()
+    assert gem.gem_timeouts == [60, 400]
+
+
+def test_a_short_note_whose_tries_all_hang_ends_well_inside_the_bots_900_s(gem, capsys, monkeypatch):
+    note = gem.home / "note60.wav"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=60", str(note)], check=True)
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
+    clock = {"now": 0.0}
+
+    async def tick(seconds):  # the waits and the hung tries both spend time on this fake clock
+        gem.gem_sleeps.append(seconds)
+        clock["now"] += seconds
+
+    def hang(key, request, size):
+        clock["now"] += gem.gem_timeouts[-1]
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(gem.mod.asyncio, "sleep", tick)
+    monkeypatch.setattr(gem.mod, "_retry_clock", lambda: clock["now"])
+    gem.gem_state["generate"] = hang
+    assert gem(str(note), "--json") == 4
+    capsys.readouterr()
+    assert gem.gem_timeouts[0] == 120 and clock["now"] <= 600 and len(gem.gem_calls) < gem.mod._GEMINI_ATTEMPTS  # stopped by the time budget, not by the 6 tries
+
+
+def test_an_answer_that_stops_early_with_sound_after_it_is_a_model_failure_but_a_silent_tail_is_not(gem, capsys):
+    loud = gem.home / "loud200.wav"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=200", "-ar", "8000", str(loud)], check=True)
+    gem.gem_state["generate"] = gemini_reply("[00:00] hola\n[00:10] adios")  # says nothing for the last 190 s
+    assert gem(str(loud), "--json") == 0
+    assert "- **Provider**: local" in body(envelope(capsys))  # Gemini's answer was discarded: this model cannot finish
+    quiet_end = gem.home / "quiet_end.wav"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=5", "-af", "apad=whole_dur=200", "-ar", "8000", str(quiet_end)], check=True)
+    assert gem(str(quiet_end), "--json") == 0
+    text = body(envelope(capsys))
+    assert "- **Provider**: gemini" in text and text.rstrip().endswith("adios")  # the same answer is right when the rest is silence
+    gem.gem_state["generate"] = gemini_reply("[00:00] hola\n[01:20] adios")  # 120 s or less uncovered: accepted
+    assert gem(str(loud), "--json", "--force") == 0 and "- **Provider**: gemini" in body(envelope(capsys))
+
+
+@pytest.mark.parametrize("language", ["ro", "ro-RO", "ron", "rum", "rom", "romanian", "Romanian", "rumano", "română", "roumain"])
+def test_every_name_of_romanian_keeps_whisper_out(cli, language):
+    assert cli.mod._whisper_language(language) is False
+
+
+def test_an_empty_model_list_is_a_usage_error_not_a_crash(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", " , ")
+    assert gem(str(gem.tone), "--json") == 2
+    env = envelope(capsys)
+    assert env["error"]["code"] == "usage" and "TRANSCRIBE_GEMINI_MODELS" in env["error"]["message"]
+    assert gem("--json", "doctor") == 1
+    assert any("TRANSCRIBE_GEMINI_MODELS" in p for p in envelope(capsys)["data"]["problems"])
 
 
 def test_gemini_404_cools_that_key_and_model_until_midnight_pacific_and_the_chain_goes_on(gem, capsys, monkeypatch):

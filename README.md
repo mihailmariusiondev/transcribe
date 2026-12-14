@@ -77,9 +77,11 @@ resolved paths.
   consecutive 30-minute pieces on the same model, each given the last lines
   and speaker names of the piece before. A 429 cools that key for that model
   and the next key serves; a 5xx, a lost answer or no answer in time
-  (the audio length, 5 to 30 minutes) waits 10 s, doubling, and asks the
-  same model again (6 tries per piece). Only when a model cannot finish
-  (every key cooling, an untrustworthy answer, the tries used up) the whole
+  (twice the audio length, 1 to 30 minutes) waits 10 s, doubling, and asks the
+  same model again (6 tries per piece, and at most 4 min plus twice the piece length
+  in all, so a short voice note gives up within minutes). Only when a model cannot finish
+  (every key cooling, an untrustworthy answer, an answer that stops more than
+  2 minutes before the end of a piece that still has sound, the tries used up) the whole
   audio restarts on the next model, so one output never mixes models or
   providers. The `.md` header names the model that wrote it.
 - Keys: `TRANSCRIBE_GEMINI_KEYS` or `GEMINI_API_KEY` (free keys work);

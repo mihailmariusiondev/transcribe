@@ -77,6 +77,8 @@ _GEMINI_PIECE_SECONDS = 1800  # longer audio goes in consecutive pieces of this 
 _GEMINI_MIN_PIECE_SECONDS = 30  # a shorter last piece joins the one before
 _GEMINI_ATTEMPTS = 6  # requests one piece may use on one model (keys rotated, waits on a 5xx or a lost answer) before that model has failed
 _GEMINI_CONTEXT_LINES = 8  # lines of the piece before given to the next one
+_GEMINI_TAIL_SECONDS = 120  # sound this long after the last stamp of an answer means the model stopped early: it cannot finish
+_retry_clock = time.monotonic  # the retry budget of one piece; tests replace it
 _GEMINI_BACKOFF = 10  # first wait after a 5xx or a lost answer, doubling up to 120 s
 _GEMINI_MAX_COOL_WAIT = 180  # a longer cool-down of every key makes this model fail: the whole audio restarts on the next one
 _SPEAKER = re.compile(r"^([^\W\d_][\w .'-]{0,30}):", re.MULTILINE)  # "Ana:" or "Speaker 1:" at the start of a line
@@ -448,7 +450,8 @@ async def _is_silent(path: Path) -> bool:
 async def _gemini_ask(model: str, rpm: int, url: str, payload: bytes, seconds: float) -> str:
     """One piece of ``seconds`` through ``model`` and no other: the transcript with stamps and tags still in. A 429 cools that key for that model and the next key serves, a refused key is retired for that model,
     a 404 cools the pair until midnight Pacific; a 5xx, a lost answer or no answer in time waits (10 s, doubling) and asks again. Raises when this model cannot finish: every key cooling, an answer that cannot be trusted, a rejected request, too many tries."""
-    timeout = min(1800, max(300, seconds))  # shortcut: a guess from the measurements (100-230 s for 600 s on a saturated big model, 23 s for 32 min on a free one); upgrade when a long call times out
+    timeout = min(1800, max(60, 2 * seconds))  # shortcut: a guess from the measurements (100-230 s for 600 s on a saturated big model, 23 s for 32 min on a free one); a short note fails fast so its caller's own limit (900 s for the Telegram bot) holds
+    give_up = _retry_clock() + 240 + 2 * seconds  # one piece may spend this long on one model, tries and waits together
     tries = 0
     while True:
         name, _ = await _gemini_slot({model: rpm})
@@ -469,7 +472,7 @@ async def _gemini_ask(model: str, rpm: int, url: str, payload: bytes, seconds: f
                 await asyncio.sleep(min(120, _GEMINI_BACKOFF * 2 ** (tries - 1)))
             else:
                 raise
-            if tries >= _GEMINI_ATTEMPTS:
+            if tries >= _GEMINI_ATTEMPTS or _retry_clock() >= give_up:
                 raise
 
 
@@ -505,11 +508,26 @@ async def _gemini_model_run(source: Path, model: str, rpm: int, codec: tuple[str
             "generationConfig": {"temperature": 0, "maxOutputTokens": 65536},
         }).encode()
         text = await _gemini_ask(model, rpm, url, payload, end - start)
+        await _gemini_covers(source, codec[0], start, end, text)
         plain = _gemini_output(text, end - start, timestamps=False)
         before, speakers = "\n".join(plain.splitlines()[-_GEMINI_CONTEXT_LINES:]), list(dict.fromkeys([*speakers, *_SPEAKER.findall(plain)]))[:8]
         out = _gemini_output(text, end - start, timestamps=options.timestamps)
         parts.append(_shift_tsv(out, start) if options.timestamps else out)
     return "\n".join(part.strip() for part in parts if part.strip())
+
+
+async def _gemini_covers(source: Path, suffix: str, start: float, end: float, text: str) -> None:
+    """The answer must reach the end of the piece: sound more than 2 min after its last stamp means the model stopped early (a silent tail is a quiet end of a call)."""
+    last = max((_stamp_seconds(m) for m in _STAMP.finditer(text)), default=0)
+    if end - start - last <= _GEMINI_TAIL_SECONDS:
+        return
+    tail = await _cut_copy(source, start + last, end, suffix)
+    try:
+        silent = await _is_silent(tail)
+    finally:
+        await asyncio.to_thread(tail.unlink, missing_ok=True)
+    if not silent:
+        raise ProviderError(f"Gemini answer discarded: stops at {last} s of {end - start:.0f} s with sound after it", 4, "incomplete", billed=True)
 
 
 async def _gemini_run(source: Path, get_flac: Callable[[], Awaitable[Path]], options: TranscribeOptions) -> tuple[str, str, str]:
@@ -805,8 +823,8 @@ class TranscribeOptions:
 
 def _whisper_language(language: str | None) -> bool:
     """True for one explicit language code that is not Romanian (Whisper is poor on Romanian): the only case where Whisper may follow Gemini on its own."""
-    code = (language or "").strip().lower().split("-")[0]
-    return bool(code) and "," not in code and code not in ("ro", "ron", "rum")
+    code = (language or "").strip().lower().split("-")[0]  # "ro", "ron", "rum", "rom", "romanian", "rumano", "română", "roumain": all Romanian
+    return bool(code) and "," not in code and code != "ro" and not code.startswith(("ron", "rom", "rum", "rou"))
 
 
 def _chain(raw: str | None, language: str | None = None) -> tuple[str, ...]:
@@ -1613,11 +1631,16 @@ def _doctor() -> dict[str, Any]:
     local_set = bool(optional_text("TRANSCRIBE_LOCAL_CMD"))
     if PROVIDER_LOCAL in chain and not local_set:
         problems.append("TRANSCRIBE_LOCAL_CMD is not set: the local fallback cannot run")
+    try:
+        models = list(gemini_models())
+    except ValueError as exc:  # a misconfigured model list is a finding, not a crash
+        models = []
+        problems.append(str(exc))
     return {
         "version": version("transcribe"),
         "python": sys.version.split()[0],
         "providers": list(chain),
-        "default_model": {PROVIDER_CF: CF_DEFAULT_MODEL, PROVIDER_GEMINI: ",".join(gemini_models())}.get(chain[0] if chain else "", GROQ_DEFAULT_MODEL),
+        "default_model": {PROVIDER_CF: CF_DEFAULT_MODEL, PROVIDER_GEMINI: ",".join(models)}.get(chain[0] if chain else "", GROQ_DEFAULT_MODEL),
         "local_command_set": local_set,
         "cloudflare_budget": cloudflare_budget,
         "max_upload_mb": max_mb,
@@ -1634,7 +1657,7 @@ def _doctor() -> dict[str, Any]:
         "auth_source": source,  # env | config (TRANSCRIBE_ENV_FILE) | none
         "paths": {"output": str(DATA_DIR), "locks": str(CACHE_DIR / "locks"), "cache": str(CACHE_DIR)},
         "groq_keys": groq_keys.status(),  # rotation order; names only, never values
-        "gemini_keys": [{**row, "model": model} for model in gemini_models() for row in groq_keys.status("gemini", model)],  # one row per key and model
+        "gemini_keys": [{**row, "model": model} for model in models for row in groq_keys.status("gemini", model)],  # one row per key and model
         "cooldown_seconds_left": _cooldown_left(),
         "provider_retries": 0,
         "exit_codes": EXIT_CODES,
@@ -1738,6 +1761,8 @@ def transcribe(
         output_name, out_dir = out_dir.name, out_dir.parent
     try:
         providers = _chain(provider, lang)
+        if PROVIDER_GEMINI in providers:
+            gemini_models(model)  # an empty TRANSCRIBE_GEMINI_MODELS is a usage error, not a crash in the run
         flag_error = (
             "--model needs --provider naming exactly one provider" if model and len(providers) != 1
             else f"Cloudflare spend estimates support only {CF_DEFAULT_MODEL}"
