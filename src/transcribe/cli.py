@@ -447,13 +447,14 @@ async def _is_silent(path: Path) -> bool:
     return bool(found) and float(found[1]) < _SILENT_PEAK_DB
 
 
-async def _gemini_ask(model: str, rpm: int, url: str, payload: bytes, seconds: float) -> str:
+async def _gemini_ask(model: str, rpm: int, url: str, payload: bytes, seconds: float, give_up: float) -> str:
     """One piece of ``seconds`` through ``model`` and no other: the transcript with stamps and tags still in. A 429 cools that key for that model and the next key serves, a refused key is retired for that model,
     a 404 cools the pair until midnight Pacific; a 5xx, a lost answer or no answer in time waits (10 s, doubling) and asks again. Raises when this model cannot finish: every key cooling, an answer that cannot be trusted, a rejected request, too many tries."""
     timeout = min(1800, max(60, 2 * seconds))  # shortcut: a guess from the measurements (100-230 s for 600 s on a saturated big model, 23 s for 32 min on a free one); a short note fails fast so its caller's own limit (900 s for the Telegram bot) holds
-    give_up = _retry_clock() + 240 + 2 * seconds  # one piece may spend this long on one model, tries and waits together
     tries = 0
     while True:
+        if _retry_clock() >= give_up:
+            raise ProviderError("Gemini time budget used up; nothing more sent", 4, "unavailable", billed=False)
         name, _ = await _gemini_slot({model: rpm})
         try:
             return _gemini_text(await _gemini_call(os.environ[name].strip(), url, payload, timeout), seconds)
@@ -484,7 +485,7 @@ def _gemini_prompt(options: TranscribeOptions, before: str, speakers: list[str])
     return f"{prompt} This is the next part of the same recording, starting at 00:00. Speakers so far: {', '.join(speakers) or 'none named'}; keep their names. The part before it ended with these lines, which you must not repeat:\n{before}"
 
 
-async def _gemini_model_run(source: Path, model: str, rpm: int, codec: tuple[str, str], windows: list[tuple[float, float]], options: TranscribeOptions) -> str:
+async def _gemini_model_run(source: Path, model: str, rpm: int, codec: tuple[str, str], windows: list[tuple[float, float]], options: TranscribeOptions, give_up: float) -> str:
     """The whole recording on ``model`` alone: one request when there is one window, else the windows in order, each told the last lines and speaker names of the one before. A piece too big for an inline request is halved."""
     pending, parts, before, speakers = list(windows), [], "", []
     url = f"{_GEMINI_ROOT}/v1beta/models/{model}:generateContent"
@@ -507,7 +508,7 @@ async def _gemini_model_run(source: Path, model: str, rpm: int, codec: tuple[str
             "contents": [{"parts": [{"inline_data": {"mime_type": codec[1], "data": base64.b64encode(audio).decode()}}, {"text": _gemini_prompt(options, before, speakers)}]}],
             "generationConfig": {"temperature": 0, "maxOutputTokens": 65536},
         }).encode()
-        text = await _gemini_ask(model, rpm, url, payload, end - start)
+        text = await _gemini_ask(model, rpm, url, payload, end - start, give_up)
         await _gemini_covers(source, codec[0], start, end, text)
         plain = _gemini_output(text, end - start, timestamps=False)
         before, speakers = "\n".join(plain.splitlines()[-_GEMINI_CONTEXT_LINES:]), list(dict.fromkeys([*speakers, *_SPEAKER.findall(plain)]))[:8]
@@ -539,10 +540,13 @@ async def _gemini_run(source: Path, get_flac: Callable[[], Awaitable[Path]], opt
     except ProviderError:  # a codec Gemini does not take: the lossless FLAC the other engines use
         source, codec = await get_flac(), (".flac", "audio/flac")
     windows = gemini_windows(await get_duration(source))
+    give_up = _retry_clock() + 240 + 2 * windows[-1][1]  # one budget for the whole recording, all models together: a short note must end inside its caller's limit
     failures: list[str] = []
     for model, rpm in gemini_models(options.model).items():
+        if failures and _retry_clock() >= give_up:
+            break  # no time left to restart the whole audio on another model
         try:
-            return await _gemini_model_run(source, model, rpm, codec, windows, options), PROVIDER_GEMINI, model
+            return await _gemini_model_run(source, model, rpm, codec, windows, options, give_up), PROVIDER_GEMINI, model
         except ProviderError as exc:
             failures.append(f"{model}: {exc}")
             log.warning("Gemini %s cannot finish this recording: %s", model, exc)

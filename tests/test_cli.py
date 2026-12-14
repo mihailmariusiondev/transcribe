@@ -1027,6 +1027,7 @@ def test_a_short_note_whose_tries_all_hang_ends_well_inside_the_bots_900_s(gem, 
     note = gem.home / "note60.wav"
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=60", str(note)], check=True)
     monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
+    monkeypatch.delenv("TRANSCRIBE_GEMINI_MODELS")  # the three default models: one budget for all of them, not one each
     clock = {"now": 0.0}
 
     async def tick(seconds):  # the waits and the hung tries both spend time on this fake clock
@@ -1042,7 +1043,8 @@ def test_a_short_note_whose_tries_all_hang_ends_well_inside_the_bots_900_s(gem, 
     gem.gem_state["generate"] = hang
     assert gem(str(note), "--json") == 4
     capsys.readouterr()
-    assert gem.gem_timeouts[0] == 120 and clock["now"] <= 600 and len(gem.gem_calls) < gem.mod._GEMINI_ATTEMPTS  # stopped by the time budget, not by the 6 tries
+    assert gem.gem_timeouts[0] == 120 and clock["now"] <= 500 and len(gem.gem_calls) < gem.mod._GEMINI_ATTEMPTS  # stopped by the time budget, not by the 6 tries
+    assert len(set(gem.gem_models)) == 1  # no model after the first had time left
 
 
 def test_an_answer_that_stops_early_with_sound_after_it_is_a_model_failure_but_a_silent_tail_is_not(gem, capsys):
