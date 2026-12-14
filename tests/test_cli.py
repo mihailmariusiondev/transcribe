@@ -439,7 +439,7 @@ def test_provider_halt_during_preparation_prevents_upload(cli, capsys, monkeypat
 def cf(cli, monkeypatch):
     for name, value in (("CLOUDFLARE_WORKERS_AI_TOKEN", "CF_CANARY"), ("CLOUDFLARE_ACCOUNT_ID", "acct")):
         monkeypatch.setenv(name, value)
-    monkeypatch.delenv("TRANSCRIBE_PROVIDERS")
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "cloudflare,local")  # the Cloudflare tests name their chain; the built-in default is Gemini
     engine = cli.home / "engine.py"
     engine.write_text("import sys, pathlib\npathlib.Path(sys.argv[2]).write_text(('hola local ' + ' '.join(sys.argv[3:])).strip())\n")
     monkeypatch.setenv("TRANSCRIBE_LOCAL_CMD", f"{sys.executable} {engine} {{input}} {{output}} {{language}}")
@@ -462,7 +462,7 @@ def body(env):
     return pathlib.Path(env["data"]["files"][0]["output"]).read_text()
 
 
-def test_default_chain_uses_cloudflare_and_records_neurons(cf, capsys):
+def test_cloudflare_chain_records_neurons(cf, capsys):
     assert cf(str(cf.tone), "-l", "es", "-c", "Ana", "--json") == 0
     env = envelope(capsys)
     text = body(env)
@@ -695,7 +695,7 @@ def test_all_keys_cooling_falls_to_cloudflare(rotation, capsys):
 def test_paid_key_stays_out_of_the_default_chain(rotation, monkeypatch, capsys):
     assert rotation.mod._chain(None) == ("groq", "cloudflare", "local")  # what the env above asks for
     monkeypatch.delenv("TRANSCRIBE_PROVIDERS")
-    assert rotation.mod._chain(None) == ("cloudflare", "local")  # the built-in default has no Groq at all
+    assert rotation.mod._chain(None) == ("gemini",)  # the built-in default has no Whisper at all
     monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "groq,cloudflare,local")
     rotation.replies["GROQ_API_KEY_2"] = rotation.replies["GROQ_API_KEY_3"] = status_error(openai.RateLimitError, 429)
     assert rotation(str(rotation.tone), "--json") == 0  # every free key dry: Cloudflare, never the paid key
@@ -715,7 +715,7 @@ def test_long_audio_rotates_per_chunk(rotation, monkeypatch, capsys):
     assert rotation.seen.count("GROQ_API_KEY_3") > 1 and rotation.seen.count("GROQ_API_KEY_2") == 1  # the dry key is tried once
 
 
-# --- Gemini first: pieces of at most 600 s, stream-copied, validated, keys rotated (HTTP faked; the local engine is a real tiny script) ---
+# --- Gemini only: the whole audio on one model (30-min pieces past an hour), stream-copied, validated, keys rotated (HTTP faked; the local engine is a real tiny script) ---
 
 KEY1, KEY2 = "AIzaGEMINI_CANARY_0123456789", "AIzaGEMINI_CANARY_SECOND_9876"
 
@@ -760,7 +760,8 @@ def gem(cli, monkeypatch):
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=7", str(long)], check=True)
     cli.gem_calls, cli.gem_sleeps, cli.gem_models, cli.gem_timeouts, cli.gem_state, cli.long = calls, sleeps, models, timeouts, state, long
 
-    def two_pieces():
+    def two_pieces():  # the 7 s file counts as "long": [0-3] and [3-7]
+        monkeypatch.setattr(cli.mod, "_GEMINI_WHOLE_SECONDS", 5)
         monkeypatch.setattr(cli.mod, "_GEMINI_PIECE_SECONDS", 3)
         monkeypatch.setattr(cli.mod, "_GEMINI_MIN_PIECE_SECONDS", 2)
 
@@ -792,26 +793,45 @@ def test_non_speech_tags_go_in_any_case_and_bracketed_speech_stays(gem):
     assert gem.mod._gemini_output(text, 5, timestamps=False) == "hola [Ana] (dijo que si) adios"
 
 
-def test_gemini_windows_cut_at_600_s_and_merge_a_short_tail():
+def test_gemini_windows_are_the_whole_audio_up_to_an_hour_then_30_min_pieces():
     from transcribe.cli import gemini_windows
-    assert gemini_windows(75) == [(0, 75)] and gemini_windows(600) == [(0, 600)]
-    assert gemini_windows(620) == [(0, 620)]  # 20 s tail joins the first piece
-    assert gemini_windows(630) == [(0, 600), (600, 630)]
-    windows = gemini_windows(74 * 60)
-    assert len(windows) == 8 and windows[0] == (0, 600) and windows[-1] == (4200, 4440)
+    assert gemini_windows(75) == [(0, 75)] and gemini_windows(3600) == [(0, 3600)]
+    assert gemini_windows(3620) == [(0, 1800), (1800, 3620)]
+    assert gemini_windows(3630) == [(0, 1800), (1800, 3600), (3600, 3630)]
+    windows = gemini_windows(170 * 60)  # the 2 h 50 call
+    assert len(windows) == 6 and windows[0] == (0, 1800) and windows[-1] == (9000, 10200)
+    assert gemini_windows(3600 + 20) == [(0, 1800), (1800, 3620)] and gemini_windows(5420) == [(0, 1800), (1800, 3600), (3600, 5420)]
+
+
+def test_gemini_sends_the_whole_audio_to_one_model_in_one_request_and_the_header_names_it(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
+    assert gem(str(gem.long), "--json") == 0
+    text = body(envelope(capsys))
+    assert len(gem.gem_calls) == 1 and gem.gem_models == ["big"]  # 7 s: one request, the best model
+    assert "- **Provider**: gemini" in text and "- **Model**: big\n" in text
 
 
 def test_gemini_pieces_join_on_one_clock_and_stamps_follow_only_timestamps(gem, capsys):
     gem.two_pieces()
-    gem.gem_state["generate"] = lambda key, request, size: gemini_reply("[00:00] alfa" if size < 300_000 else "[00:01] beta")  # 3 s vs 4 s of wav
+    gem.gem_state["generate"] = lambda key, request, size: gemini_reply("[00:00] Ana: alfa" if size < 300_000 else "[00:01] Ana: beta")  # 3 s vs 4 s of wav
     assert gem(str(gem.long), "--json") == 0
-    assert body(envelope(capsys)).rstrip().endswith("alfa\nbeta") and len(gem.gem_calls) == 2
+    assert body(envelope(capsys)).rstrip().endswith("Ana: alfa\nAna: beta") and len(gem.gem_calls) == 2
     assert {k for k, _ in gem.gem_calls} == {KEY1, KEY2}  # the second piece takes the other key, its slot is free
+    first, second = (c[1]["contents"][0]["parts"][1]["text"] for c in gem.gem_calls)
+    assert "next part" not in first and "next part" in second and "Speakers so far: Ana" in second and "Ana: alfa" in second  # told how the piece before ended
     assert gem(str(gem.long), "--timestamps", "--json") == 0
     env = envelope(capsys)
-    assert body(env).rstrip().endswith("[00:00:00] alfa\n[00:00:04] beta")  # the second piece starts at 3 s
+    assert body(env).rstrip().endswith("[00:00:00] Ana: alfa\n[00:00:04] Ana: beta")  # the second piece starts at 3 s
     srt = pathlib.Path(env["data"]["files"][0]["output"]).with_suffix(".srt").read_text()
-    assert "00:00:00,000 --> 00:00:03,000\nalfa" in srt and "00:00:04,000 --> 00:00:07,000\nbeta" in srt
+    assert "00:00:00,000 --> 00:00:03,000\nAna: alfa" in srt and "00:00:04,000 --> 00:00:07,000\nAna: beta" in srt
+
+
+def test_gemini_piece_too_big_for_one_request_is_halved_on_the_same_model(gem, capsys, monkeypatch):
+    monkeypatch.setattr(gem.mod, "_GEMINI_INLINE_MAX", 400_000)  # the 7 s wav is 617 kB
+    monkeypatch.setattr(gem.mod, "_GEMINI_MIN_PIECE_SECONDS", 1)
+    assert gem(str(gem.long), "--json") == 0
+    capsys.readouterr()
+    assert len(gem.gem_calls) == 2 and len(set(gem.gem_models)) == 1
 
 
 def test_gemini_requests_of_one_key_are_spaced_4_s(gem, capsys, monkeypatch):
@@ -872,7 +892,13 @@ def test_transcribe_lang_is_the_default_hint_and_the_flag_overrides_it(gem, caps
     assert "Speakers use es and ro" in gem.gem_calls[0][1]["contents"][0]["parts"][1]["text"]
     assert gem(str(gem.tone), "--json", "-l", "en", "--force") == 0
     capsys.readouterr()
-    assert "The language is en." in gem.gem_calls[1][1]["contents"][0]["parts"][1]["text"]
+    assert "The main language is en." in gem.gem_calls[1][1]["contents"][0]["parts"][1]["text"]
+
+
+def test_gemini_prompt_always_says_spanish_romanian_english_or_a_mix_and_no_language_is_detected(gem, capsys):
+    assert gem(str(gem.tone), "--json") == 0
+    capsys.readouterr()
+    assert "Spanish, Romanian or English, or a mix of them" in gem.gem_calls[0][1]["contents"][0]["parts"][1]["text"]
 
 
 def test_comma_languages_are_left_to_auto_detect_by_the_other_engines(cli, capsys, monkeypatch):
@@ -902,81 +928,80 @@ def test_gemini_problem_rules(gem, text, finish, seconds, problem):
 
 
 @pytest.mark.parametrize("reply", [
-    busy(503),
-    busy(408),
     gemini_reply("[00:00] cortado", "MAX_TOKENS"),
     gemini_reply("", "STOP"),
     (200, {}, {"candidates": [], "promptFeedback": {"blockReason": "SAFETY"}}),
     (400, {}, {"error": {"message": "bad audio"}}),
 ])
-def test_gemini_failed_piece_falls_through_to_local_at_once_without_waiting(gem, capsys, reply):
+def test_gemini_answer_that_cannot_be_trusted_ends_that_model_at_once_and_the_chain_falls_to_local(gem, capsys, reply):
     gem.gem_state["generate"] = reply
     assert gem(str(gem.tone), "--json") == 0
-    assert "- **Provider**: local" in body(envelope(capsys)) and len(gem.gem_calls) == 1  # one model, one try: no 30 s or 2 min retries
-    assert not [s for s in gem.gem_sleeps if s >= 30]
+    assert "- **Provider**: local" in body(envelope(capsys)) and len(gem.gem_calls) == 1  # no retry of a bad answer
+    assert not [s for s in gem.gem_sleeps if s >= 1]  # no wait before the next model
 
 
-def test_gemini_late_answer_steps_down_at_once_and_cools_the_model_on_every_key(gem, capsys, monkeypatch):
-    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
+@pytest.mark.parametrize("failure", [busy(503), busy(408), "timeout"])
+def test_gemini_5xx_or_timeout_asks_the_same_model_again_with_a_growing_wait(gem, capsys, failure):
+    answers = iter([failure, failure, gemini_reply("[00:00] por fin")])
 
     def generate(key, request, size):
-        if gem.gem_state["model"] == "big":
+        answer = next(answers)
+        if answer == "timeout":
             raise TimeoutError("timed out")
-        return gemini_reply()
+        return answer
 
     gem.gem_state["generate"] = generate
     assert gem(str(gem.tone), "--json") == 0
-    assert "- **Model**: small" in body(envelope(capsys)) and gem.gem_models == ["big", "small"]  # one try on big (not one per key), then small
-    assert not [s for s in gem.gem_sleeps if s >= 30]
-    state = gem_state_file(gem)
-    assert set(state) == {"GEMINI_API_KEY:big", "GEMINI_API_KEY_2:big"} and all(e["reason"] == "slow" and 3500 < e["until"] - time.time() <= 3600 for e in state.values())
-    gem.gem_models.clear()
-    assert gem(str(gem.tone), "--json", "--force") == 0 and gem.gem_models == ["small"]  # the next run does not wait for it again
-    capsys.readouterr()
+    text = body(envelope(capsys))
+    assert "- **Provider**: gemini" in text and text.rstrip().endswith("por fin") and len(gem.gem_calls) == 3
+    assert len(set(gem.gem_models)) == 1 and [s for s in gem.gem_sleeps if s >= 10] == [10, 20]  # same model, 10 s then 20 s; no model was dropped
+    assert not (gem.home / "state" / "transcribe" / "gemini-keys.json").exists()  # nothing is cooled for the next run
 
 
-def late_big(gem):
+def test_gemini_model_that_keeps_failing_restarts_the_whole_audio_on_the_next_model_and_never_mixes(gem, capsys, monkeypatch):
+    gem.two_pieces()
+    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
+
     def generate(key, request, size):
-        if gem.gem_state["model"] == "big":
-            raise TimeoutError("timed out")
-        return gemini_reply()
+        if gem.gem_state["model"] == "big":  # the first piece works, the second never answers
+            return gemini_reply("[00:00] BIG uno") if size < 300_000 else busy(503)
+        return gemini_reply("[00:00] small uno" if size < 300_000 else "[00:01] small dos")
 
     gem.gem_state["generate"] = generate
+    assert gem(str(gem.long), "--json") == 0
+    text = body(envelope(capsys))
+    assert text.rstrip().endswith("small uno\nsmall dos") and "BIG" not in text and "- **Model**: small\n" in text
+    attempts = gem.mod._GEMINI_ATTEMPTS
+    assert gem.gem_models == ["big"] + ["big"] * attempts + ["small", "small"]  # piece 1 on big, piece 2 retried on big, then the whole audio again on small
 
 
-@pytest.mark.parametrize("how", ["flag", "setting"])
-def test_gemini_patient_run_waits_longer_and_steps_down_without_writing_the_slow_cooldown(gem, capsys, monkeypatch, how):
+def test_gemini_every_model_failing_names_each_and_exits_with_the_last_kind(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
     monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
-    late_big(gem)
-    flags = ["--patient"] if how == "flag" else []
-    if how == "setting":
-        monkeypatch.setenv("TRANSCRIBE_GEMINI_PATIENT", "1")
-    assert gem(str(gem.tone), "--json", *flags) == 0
-    assert "- **Model**: small" in body(envelope(capsys)) and gem.gem_models == ["big", "small"]
-    assert gem.gem_timeouts == [600, 600]  # max(600, 3 x 2 s)
-    assert not (gem.home / "state" / "transcribe" / "gemini-keys.json").exists()  # a fast caller is not demoted by it
-    gem.gem_models.clear()
-    assert gem(str(gem.tone), "--json", "--force", *flags) == 0 and gem.gem_models == ["big", "small"]  # asked again next time
+    gem.gem_state["generate"] = busy(503)
+    assert gem(str(gem.tone), "--json") == 4
+    message = envelope(capsys)["error"]["message"]
+    assert "big: Gemini answered HTTP 503" in message and "small: Gemini answered HTTP 503" in message
 
 
-def test_gemini_patient_run_ignores_a_slow_cooldown_but_not_a_quota_one(gem, capsys, monkeypatch):
-    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
-    late_big(gem)
-    assert gem(str(gem.tone), "--json") == 0  # a fast caller cools big as slow on both keys
+def test_whisper_follows_gemini_only_for_one_explicit_language_that_is_not_romanian(gem, capsys, monkeypatch):
+    for name, value in (("CLOUDFLARE_WORKERS_AI_TOKEN", "CF_CANARY"), ("CLOUDFLARE_ACCOUNT_ID", "acct")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("TRANSCRIBE_PROVIDERS")
+    calls = []
+    monkeypatch.setattr(gem.mod, "_cf_post", lambda model, payload, credentials: calls.append(payload) or (200, {"success": True, "result": {"text": " hola cf", "usage": {"neurons": 5.0}}}))
+    gem.gem_state["generate"] = busy(503)
+    assert [gem.mod._chain(None, language) for language in (None, "", "ro", "ro-RO", "es,ro", "es,en")] == [("gemini",)] * 6
+    assert gem.mod._chain(None, "es") == gem.mod._chain(None, "en-GB") == ("gemini", "cloudflare", "groq")
+    for flags in ((), ("-l", "ro"), ("-l", "es,ro")):  # Gemini cannot answer and Whisper must not step in
+        assert gem(str(gem.tone), "--json", "--force", *flags) == 4
+        assert calls == []
+        capsys.readouterr()
+    monkeypatch.setenv("TRANSCRIBE_LANG", "es")  # a configured default is not an explicit choice
+    assert gem(str(gem.tone), "--json", "--force") == 4 and calls == []
     capsys.readouterr()
-    gem.gem_models.clear()
-    gem.gem_state["generate"] = gemini_reply()
-    assert gem(str(gem.tone), "--json", "--force") == 0 and gem.gem_models == ["small"]  # fast: skips it
-    capsys.readouterr()
-    gem.gem_models.clear()
-    assert gem(str(gem.tone), "--json", "--force", "--patient") == 0 and gem.gem_models == ["big"]  # patient: asks it
-    assert "- **Model**: big" in body(envelope(capsys))
-    gem.gem_state["generate"] = lambda key, request, size: DAILY if gem.gem_state["model"] == "big" else gemini_reply()
-    gem.gem_models.clear()
-    assert gem(str(gem.tone), "--json", "--force", "--patient") == 0 and gem.gem_models == ["big", "big", "small"]  # both keys answer 429 and are cooled as rate_limited
-    capsys.readouterr()
-    gem.gem_models.clear()
-    assert gem(str(gem.tone), "--json", "--force", "--patient") == 0 and gem.gem_models == ["small"]  # a real quota cool-down is kept, even over a slow one
+    assert gem(str(gem.tone), "--json", "--force", "-l", "es") == 0 and len(calls) == 1  # an explicit single language: the whole audio restarts on Cloudflare
+    assert "- **Provider**: cloudflare" in body(envelope(capsys))
 
 
 def test_a_longer_cooldown_keeps_its_reason(gem):
@@ -988,19 +1013,10 @@ def test_a_longer_cooldown_keeps_its_reason(gem):
     assert [r["reason"] for r in keys.status("gemini", "m") if r["name"] == "GEMINI_API_KEY"] == ["slow"]
 
 
-def test_gemini_5xx_steps_down_without_cooling_the_model_for_the_other_pieces(gem, capsys, monkeypatch):
-    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
-    gem.gem_state["generate"] = lambda key, request, size: busy(503) if gem.gem_state["model"] == "big" else gemini_reply()
-    assert gem(str(gem.tone), "--json") == 0
-    assert "- **Model**: small" in body(envelope(capsys)) and gem.gem_models == ["big", "small"]
-    assert not (gem.home / "state" / "transcribe" / "gemini-keys.json").exists()
-
-
-def test_gemini_request_deadline_follows_the_length_of_the_audio(gem, capsys):
+def test_gemini_request_deadline_is_the_audio_length_between_5_and_30_minutes(gem, capsys):
     assert gem(str(gem.tone), "--json") == 0  # 2 s of audio
     capsys.readouterr()
-    assert gem.gem_timeouts == [11]
-    assert min(300, 10 + 600 / 2) == 300  # the old limit is the cap, reached by a full 600 s piece
+    assert gem.gem_timeouts == [300]
 
 
 def test_gemini_404_cools_that_key_and_model_until_midnight_pacific_and_the_chain_goes_on(gem, capsys, monkeypatch):
@@ -1074,12 +1090,12 @@ def test_gemini_alone_reports_the_exit_code(gem, capsys, monkeypatch):
         assert env["outcome"] == kind and "AIzaGEMINI_CANARY" not in json.dumps(env)
 
 
-def test_gemini_one_bad_piece_alone_goes_down_the_chain_and_both_engines_are_named(gem, capsys):
+def test_gemini_one_bad_piece_restarts_the_whole_audio_on_the_next_provider_and_nothing_is_mixed(gem, capsys):
     gem.two_pieces()
     gem.gem_state["generate"] = lambda key, request, size: gemini_reply("[00:00] alfa") if size < 300_000 else busy(503)
     assert gem(str(gem.long), "--json") == 0
     text = body(envelope(capsys))
-    assert "- **Provider**: gemini,local" in text and "- **Model**: gemini-3.5-flash-lite,local-command" in text and text.rstrip().endswith("alfa\nhola local")
+    assert "- **Provider**: local\n" in text and "- **Model**: local-command\n" in text and text.rstrip().endswith("hola local") and "alfa" not in text
 
 
 def test_empty_transcription_fails_unless_allow_empty_and_text_goes_to_the_named_directory_only(gem, capsys, monkeypatch):
@@ -1116,53 +1132,12 @@ def second(gem, monkeypatch):
     return gem
 
 
-def ask_second(second, capsys, text, *flags):
-    second.cf_reply["value"] = (200, {"success": True, "result": {"text": text, "usage": {"neurons": 5.0}}})
-    assert second(str(second.tone), "--text", "--allow-empty", "--out", str(second.home / "o"), *flags) == 0
-    assert len(second.gem_calls) == 1 and len(second.cf_calls) == 1 and second.cf_calls[0]["vad_filter"] is True  # asked once, with the voice filter
-    return capsys.readouterr().out
-
-
-def test_a_wordless_piece_with_sound_keeps_a_real_second_opinion(second, capsys):
-    assert ask_second(second, capsys, "Hola, buenas tardes.") == "Hola, buenas tardes.\n"
-
-
-@pytest.mark.parametrize("junk", [".", "Thank you.", "Music", "Sí. Gracias.", "I'm sorry.", "笑", "[00:00] Gracias por ver el vídeo", "Subtítulos realizados por la comunidad de Amara.org"])
-def test_a_wordless_piece_with_sound_stays_empty_on_whisper_junk(second, capsys, junk):
-    assert ask_second(second, capsys, junk) == ""
-
-
-def test_a_wordless_piece_stays_empty_when_the_second_opinion_fails_and_the_local_engine_is_never_asked(second, capsys, caplog):
-    second.cf_reply["value"] = (401, {"success": False, "errors": [{"code": 10000, "message": "Authentication error CF_CANARY"}]})
-    with caplog.at_level("INFO"):
-        assert second(str(second.tone), "--text", "--allow-empty", "--out", str(second.home / "o")) == 0
-    assert capsys.readouterr().out == ""  # not "hola local": the chain's local step is skipped for a second opinion
-    assert "the second opinion failed (ProviderError kind=" in caplog.text and "billed=" in caplog.text and "CF_CANARY" not in caplog.text
-
-
-def test_a_wordless_piece_asks_nobody_when_only_the_local_engine_follows_gemini(gem, capsys):
-    gem.gem_state["generate"] = gemini_reply("[00:00]")  # chain gemini,local
-    assert gem(str(gem.tone), "--text", "--allow-empty", "--out", str(gem.home / "o")) == 0
-    assert capsys.readouterr().out == "" and len(gem.gem_calls) == 1
-
-
-def test_gemini_alone_keeps_a_wordless_piece_empty_and_a_silent_piece_never_asks_the_rest(second, capsys, monkeypatch):
-    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
+def test_a_wordless_answer_and_a_silent_audio_stay_empty_and_ask_no_whisper(second, capsys, monkeypatch):
     assert second(str(second.tone), "--text", "--allow-empty", "--out", str(second.home / "o")) == 0 and capsys.readouterr().out == ""
-    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini,cloudflare")
     silent = second.home / "silent.wav"
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=2", str(silent)], check=True)
     assert second(str(silent), "--text", "--allow-empty", "--out", str(second.home / "o")) == 0 and capsys.readouterr().out == ""
-    assert second.cf_calls == []
-
-
-@pytest.mark.parametrize(("text", "speech"), [
-    ("Hola, ¿qué tal? Te llamo por lo del pedido.", True), ("Hola, buenas.", True), ("[00:10] Sí, claro que sí", True),
-    ("", False), (".", False), ("Thank you.", False), ("Thank you. Thank you.", False), ("I'm sorry.", False), ("Gracias. Gracias. Gracias. Gracias.", False), ("笑", False), ("Hola", False),
-    ("Thanks for watching this one", False), ("¡SUSCRÍBETE! y dale a me gusta", False), ("Nu uitați să vă abonați la canal", False), ("Субтитры сделал DimaTorzok", False),
-])
-def test_is_speech_wants_two_real_words_and_no_listed_phrase(cli, text, speech):
-    assert cli.mod._is_speech(text) is speech
+    assert second.cf_calls == [] and len(second.gem_calls) == 1  # Gemini answered "[00:00]" once; the silent file was never sent
 
 
 def test_a_file_whose_lock_another_process_holds_fails_with_no_output_even_with_allow_empty(gem, capsys):
@@ -1196,11 +1171,12 @@ def test_a_silent_piece_is_never_sent_but_a_quiet_one_with_sound_is(gem, capsys)
     capsys.readouterr()
 
 
-def test_gemini_codec_it_cannot_copy_goes_to_local_without_a_request(gem, capsys):
+def test_gemini_codec_it_cannot_copy_is_sent_as_flac(gem, capsys):
     odd = gem.home / "odd.wav"
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=2", "-c:a", "adpcm_ima_wav", str(odd)], check=True)
     assert gem(str(odd), "--json") == 0
-    assert "- **Provider**: local" in body(envelope(capsys)) and gem.gem_calls == []
+    assert "- **Provider**: gemini" in body(envelope(capsys)) and len(gem.gem_calls) == 1
+    assert gem.gem_calls[0][1]["contents"][0]["parts"][0]["inline_data"]["mime_type"] == "audio/flac"  # lossless, never a lossy re-encode
 
 
 def test_gemini_piece_over_the_inline_limit_goes_to_local_without_a_request(gem, capsys, monkeypatch):
@@ -1264,12 +1240,6 @@ def test_config_example_uses_supported_defaults(tmp_path, monkeypatch):
     config_path.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
     monkeypatch.setattr(paths, "CONFIG_FILE", config_path)
     assert paths._read_config() == {
-        "TRANSCRIBE_PROVIDERS": "cloudflare,local",
+        "TRANSCRIBE_GEMINI_KEYS": "GEMINI_API_KEY",
         "TRANSCRIBE_CF_MONTHLY_CAP_USD": "0",
     }
-
-
-@pytest.mark.parametrize("rows", ["0.000\t1.500\tThank you.", "0.000\t2.000\t.", "0.000\t1.000\tMusic\n1.000\t2.000\tGracias."])
-def test_timed_junk_is_not_speech_because_of_its_numbers(cli, rows):
-    assert not cli.mod._is_speech(cli.mod._words_only(rows, timestamps=True))
-    assert cli.mod._is_speech(cli.mod._words_only("0.000\t1.500\tHola, buenas tardes.", timestamps=True))

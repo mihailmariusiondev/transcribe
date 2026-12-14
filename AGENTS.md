@@ -1,5 +1,5 @@
 # transcribe
-CLI that turns audio/video into text through a provider chain (Cloudflare Workers AI Whisper with a spend cap, Groq/Gemini keys, a local engine fallback) and extracts digital PDF text locally.
+CLI that turns audio/video into text with Google Gemini (one model per audio; Whisper on Cloudflare/Groq only for an explicit non-Romanian `--lang`, or by `--provider`) and extracts digital PDF text locally.
 Skill: `skill/SKILL.md`
 
 ## Commands
@@ -15,6 +15,7 @@ Skill: `skill/SKILL.md`
 - Python 3.12+, uv, ffmpeg (audio/video input).
 
 ## Gotchas
+- Engine rule: Gemini only, no language detection (the prompt names Spanish, Romanian, English or a mix); one model from start to end of an audio (whole audio in one request up to 1 h, else 30-min pieces on the same model); 5xx/429/timeout retry the same model, and only a model that cannot finish restarts the whole audio on the next; Whisper never runs unless `--lang` is one code other than `ro`. Keep README, `skill/SKILL.md` and `config.example` in line with it.
 - Config is optional `KEY=VALUE` lines in `$XDG_CONFIG_HOME/transcribe/config` (template: `config.example`); the environment wins over it. Only names registered in `src/transcribe/runtime.py` are accepted.
 - Secrets (`GROQ_API_KEY`, `CLOUDFLARE_WORKERS_AI_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `GEMINI_API_KEY`) come from the environment or the dotenv file named by `TRANSCRIBE_ENV_FILE`, never from the config file.
 - Data, cache and state live under `transcribe/` in `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME`; the spend ledger is in state so a cache wipe keeps it.

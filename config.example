@@ -1,5 +1,7 @@
-# Provider chain for media; PDFs always use local extraction.
-TRANSCRIBE_PROVIDERS=cloudflare,local
+# Gemini is the only engine by default (one model per audio); PDFs always use local extraction.
+# Names of the environment variables that hold your Gemini keys, rotated in order (free keys work).
+TRANSCRIBE_GEMINI_KEYS=GEMINI_API_KEY
+# Whisper (Cloudflare, Groq) runs only after Gemini and only for an explicit --lang that is one code other than ro.
 # Zero keeps Cloudflare usage within the free allowance.
 TRANSCRIBE_CF_MONTHLY_CAP_USD=0
 # Set the path to your own local engine and preserve the placeholders.

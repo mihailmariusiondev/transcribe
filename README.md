@@ -1,8 +1,8 @@
 # transcribe
 
 Transcribe local audio and video to Markdown or extract text from digital PDFs.
-Media can use Cloudflare Workers AI, a local engine, Groq or Gemini. PDFs are
-processed locally with PyMuPDF.
+Media goes to Google Gemini; Cloudflare Workers AI, Groq and a local engine
+are opt-in. PDFs are processed locally with PyMuPDF.
 
 ## Install
 
@@ -20,7 +20,7 @@ provider setup. `transcribe selftest` runs offline fixtures.
 ## Usage
 
 ```sh
-transcribe sample.ogg -l es -c "Workshop vocabulary" --dry-run --json
+transcribe sample.ogg -c "Workshop vocabulary" --dry-run --json
 transcribe sample.ogg --provider local --text
 transcribe ./samples -r --dry-run --json
 transcribe sample.pdf --out sample.md --json
@@ -63,33 +63,43 @@ non-secret settings. The environment and the optional dotenv file named by
 `TRANSCRIBE_ENV_FILE` hold credentials. `doctor` reports setting names and
 resolved paths.
 
-- `TRANSCRIBE_PROVIDERS` or `--provider` sets the ordered chain. The default
-  is `cloudflare,local`. `--model` requires exactly one provider.
+- Engine rule (agents: read this first). Transcription uses Google Gemini
+  only, with one prompt that says the audio may be Spanish, Romanian or
+  English, or a mix: there is no language detection and nothing asks.
+  Whisper (Cloudflare, then Groq) never runs on its own: it follows Gemini
+  only when the caller passes `--lang` with one code that is not Romanian
+  (`--lang es`), because Whisper is poor on Romanian. A configured
+  `TRANSCRIBE_LANG` is a Gemini hint, not that choice.
+- One model from the start to the end of an audio, in the order of
+  `TRANSCRIBE_GEMINI_MODELS` (`model[:rpm]`, default 5 requests a minute;
+  built-in `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`).
+  Up to 1 h the whole audio goes in one request; longer audio goes in
+  consecutive 30-minute pieces on the same model, each given the last lines
+  and speaker names of the piece before. A 429 cools that key for that model
+  and the next key serves; a 5xx, a lost answer or no answer in time
+  (the audio length, 5 to 30 minutes) waits 10 s, doubling, and asks the
+  same model again (6 tries per piece). Only when a model cannot finish
+  (every key cooling, an untrustworthy answer, the tries used up) the whole
+  audio restarts on the next model, so one output never mixes models or
+  providers. The `.md` header names the model that wrote it.
+- Keys: `TRANSCRIBE_GEMINI_KEYS` or `GEMINI_API_KEY` (free keys work);
+  limits are tracked per key and model. The client stream-copies compatible
+  audio codecs (others go as lossless FLAC) and validates each answer.
+- `TRANSCRIBE_PROVIDERS` or `--provider` sets the chain by hand; each
+  member restarts the whole audio. `--model` requires exactly one provider.
+  The Cloudflare, Groq and local engines below are used only when named
+  this way or by the `--lang` rule above.
 - Cloudflare uses the daily free allowance before the local monthly cap.
   Set `TRANSCRIBE_CF_MONTHLY_CAP_USD=0` for free allowance only.
   The ledger covers runs sharing the same XDG state directory.
 - `TRANSCRIBE_LOCAL_CMD` runs an executable without a shell. Its
   `{input}` is a mono 16 kHz FLAC and it must write to `{output}`.
   An optional `{language}` receives the language hint.
-- Groq is opt-in. Set `TRANSCRIBE_GROQ_KEYS` to the environment variable
+- Groq: set `TRANSCRIBE_GROQ_KEYS` to the environment variable
   names in rotation order or use `GROQ_API_KEY`. The client rotates away
   from refused or throttled keys and persists cooldowns in XDG state.
-- Gemini is opt-in. Use `TRANSCRIBE_GEMINI_KEYS` or `GEMINI_API_KEY`.
-  It stream-copies pieces of compatible audio codecs, validates each
-  response, and falls back by piece. Its timed output reflects the model's
-  stamp granularity.
-  `TRANSCRIBE_GEMINI_MODELS` lists the models best first (`model[:rpm]`,
-  default 5 requests a minute); a piece uses the best model that some key
-  can still serve, and limits are tracked per key and model.
-- `TRANSCRIBE_LANG` sets the language hint for runs without `--lang`; it
-  takes the same comma list (`es,ro`).
-- Gemini speed or quality: by default a request that is not answered within
-  `10 + seconds/2` s (at most 300) steps down to the next model, and a model
-  that misses it is skipped by every run for an hour. The big models can take
-  80-200 s for a 23 s clip, so background callers that want them use
-  `--patient` or `TRANSCRIBE_GEMINI_PATIENT=1`: the deadline is
-  `max(600, 3 x seconds)`, a miss steps down for that piece only, and the
-  shared hour-long skip is neither written nor obeyed.
+- `TRANSCRIBE_LANG` sets a language hint for runs without `--lang`; it
+  takes the same comma list (`es,ro`) and tells Gemini the speakers mix them.
 
 Output and locks use the XDG data and cache directories. The spend ledger
 and cooldowns use the XDG state directory. Review the JSON billing status
@@ -124,13 +134,13 @@ PDF extraction.
 │ *    paths      <path>  Audio/video/PDF files or folders [required]                              │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
-│ --lang         -l      <str>               ISO language hint, e.g. es/ro/en; a comma list        │
-│                                            (es,ro) for speakers who mix them (Gemini hint;       │
-│                                            others auto-detect). Default: TRANSCRIBE_LANG         │
+│ --lang         -l      <str>               Optional: one code (es) also lets Whisper follow      │
+│                                            Gemini unless it is ro; a comma list (es,ro) tells    │
+│                                            Gemini the speakers mix them. Default: none (Gemini   │
+│                                            is told es/ro/en or a mix)                            │
 │ --context      -c      <str>               Names/jargon to bias spelling (≤224 tok)              │
 │ --provider             <str>               Comma list overriding TRANSCRIBE_PROVIDERS (default   │
-│                                            cloudflare,local): cloudflare, local, groq, gemini    │
-│                                            (opt-in)                                              │
+│                                            gemini): gemini, cloudflare, groq, local              │
 │ --model                <str>               Model id of the one provider named by --provider      │
 │ --out          -o      <path>              Output dir, or FILE.md for one source. Defaults to    │
 │                                            the XDG data directory.                               │
@@ -149,29 +159,26 @@ PDF extraction.
 │                                            written                                               │
 │ --timestamps                               Audio/video: timestamps (hh:mm:ss per segment) in the │
 │                                            .md plus a .srt subtitle file next to it              │
-│ --patient                                  Gemini: wait up to max(600 s, 3x the audio) for the   │
-│                                            best model instead of stepping down after ~10 s +     │
-│                                            half the audio; for background callers. Default:      │
-│                                            TRANSCRIBE_GEMINI_PATIENT=1                           │
 │ --allow-empty                              A recording without speech is not an error: exit 0,   │
 │                                            nothing written, empty stdout under --text            │
 │ --help         -h                          Show this message and exit.                           │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 
  Output: $XDG_DATA_HOME/transcribe/{stem}__{sha256-12}.md (deterministic per source)
- --provider: cloudflare,local by default (Cloudflare under a local spend cap, then a local engine);
- groq (keys rotated, TRANSCRIBE_GROQ_KEYS) and gemini (keys rotated, TRANSCRIBE_GEMINI_KEYS; models
- in order, TRANSCRIBE_GEMINI_MODELS; 10-min pieces, stamped) only when named or set in
- TRANSCRIBE_PROVIDERS.
+ Engine: Google Gemini only, one model from start to end of an audio (keys rotated,
+ TRANSCRIBE_GEMINI_KEYS; models in order, TRANSCRIBE_GEMINI_MODELS; a model that cannot finish
+ restarts the whole audio on the next); under 1 h in one request, longer in 30-min pieces on the
+ same model; no language detection, the prompt says Spanish, Romanian, English or a mix. Whisper
+ (cloudflare, then groq) follows only when --lang is one code that is not Romanian (--lang es);
+ --provider or TRANSCRIBE_PROVIDERS overrides the chain.
  --text: print just the transcript on stdout.
- --model: model id of the one provider named by --provider (for gemini it replaces the model
- chain).
+ --model: model id of the one provider named by --provider (for gemini it replaces the model chain;
+ the .md header names the model that wrote it).
  --context: names/jargon for spelling bias (≤224 tokens).
  --force: re-processes existing outputs and keeps the previous one as <output>.prevN — never
  deletes.
- Cost: a plain run uploads media to Cloudflare Workers AI within the spend cap
- (TRANSCRIBE_CF_MONTHLY_CAP_USD), else runs the local engine; sources with a finished output are
- skipped; --dry-run previews provider, seconds and cost without any API call.
+ Cost: a plain run uploads the audio to Google Gemini (free keys); sources with a finished output
+ are skipped; --dry-run previews provider, seconds and cost without any API call.
 
  Health check: transcribe doctor [--live] [--json] (offline: ffmpeg, secret names, paths,
  cool-down, Cloudflare budget; --live adds one free Groq GET /models, no audio)

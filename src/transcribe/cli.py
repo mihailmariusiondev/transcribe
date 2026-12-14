@@ -63,7 +63,7 @@ PROVIDER_GEMINI = "gemini"
 PROVIDER_PDF = "pymupdf"
 GROQ_DEFAULT_MODEL = "whisper-large-v3-turbo"
 CF_DEFAULT_MODEL = "@cf/openai/whisper-large-v3-turbo"
-DEFAULT_PROVIDERS = f"{PROVIDER_CF},{PROVIDER_LOCAL}"
+DEFAULT_PROVIDERS = PROVIDER_GEMINI  # Gemini only; Whisper joins it only for an explicit single non-Romanian --lang, see _chain
 _PROVIDER_SECRETS = {PROVIDER_CF: ("CLOUDFLARE_WORKERS_AI_TOKEN", "CLOUDFLARE_ACCOUNT_ID")}  # Groq: groq_key_names(), Gemini: gemini_key_names()
 _KEY_BLOCKS = ("rate_limited", "auth", "challenge")  # a Groq answer about this key only: rotate to the next one
 _CF_API_ROOT = "https://api.cloudflare.com/client/v4"
@@ -72,11 +72,14 @@ _CF_FREE_ALLOWANCE_EXHAUSTED = 3036  # Cloudflare error code: the daily free neu
 # midnight Pacific https://ai.google.dev/gemini-api/docs/rate-limits.md.txt, retry on 408/429/5xx https://ai.google.dev/gemini-api/docs/troubleshooting.md.txt
 _GEMINI_ROOT = "https://generativelanguage.googleapis.com"
 _GEMINI_INLINE_MAX = 14 * 1024 * 1024  # base64 adds a third and the whole request may not pass 20 MB
-_GEMINI_PIECE_SECONDS = 600  # the longest the model followed to the end in the measurements
+_GEMINI_WHOLE_SECONDS = 3600  # up to this the whole audio goes in one request: a 32 min call gave the same text whole and in pieces (07/12/2026)
+_GEMINI_PIECE_SECONDS = 1800  # longer audio goes in consecutive pieces of this length on one model, each told how the one before ended
 _GEMINI_MIN_PIECE_SECONDS = 30  # a shorter last piece joins the one before
-_GEMINI_CONCURRENCY = 4
-_GEMINI_SLOW_COOL = 3600  # a model that does not answer in time is skipped on every key for this long (a 5xx is not: one busy piece must not demote the model for its siblings); measured 80-200 s for 23 s of audio on the big models, 1.5 s on the lite ones
-_GEMINI_MAX_COOL_WAIT = 180  # a longer cool-down of every key hands the piece to the next provider
+_GEMINI_ATTEMPTS = 6  # requests one piece may use on one model (keys rotated, waits on a 5xx or a lost answer) before that model has failed
+_GEMINI_CONTEXT_LINES = 8  # lines of the piece before given to the next one
+_GEMINI_BACKOFF = 10  # first wait after a 5xx or a lost answer, doubling up to 120 s
+_GEMINI_MAX_COOL_WAIT = 180  # a longer cool-down of every key makes this model fail: the whole audio restarts on the next one
+_SPEAKER = re.compile(r"^([^\W\d_][\w .'-]{0,30}):", re.MULTILINE)  # "Ana:" or "Speaker 1:" at the start of a line
 _GEMINI_AUDIO = {  # ffprobe codec name -> (suffix of the stream-copied piece, MIME); any other codec would need a re-encode
     "aac": (".aac", "audio/aac"), "mp3": (".mp3", "audio/mpeg"), "opus": (".ogg", "audio/ogg"), "vorbis": (".ogg", "audio/ogg"),
     "flac": (".flac", "audio/flac"), "pcm_s16le": (".wav", "audio/wav"), "pcm_s24le": (".wav", "audio/wav"),
@@ -87,27 +90,21 @@ _NON_SPEECH = re.compile(  # the tags the model writes for what is not speech: [
     r"\[[A-Z][A-Z _-]*\]|(?i:[\[<(]\s*(?:music|musica|música|noise|silence|laughter|laughs|applause|inaudible|crosstalk|beep|bleep|bip|pitido|tone|tono|cough|tos|sigh|suspiro|ruido|risas|silencio|ininteligible|zgomot|sunet|muzică|muzica|râsete)(?:s|ing)?\s*[\]>)])"
 )
 _SILENT_PEAK_DB = -50  # a piece whose loudest sample is below this has no speech (digital silence measures -91): it is never sent. Peak, not RMS: a long piece with a few quiet words has a tiny RMS
-# Phrases Whisper invents on quiet audio, from the Grabador app's list (lowercase, no accents, matched on text normalised by _invented): add a new one here when it shows up
-_HALLUCINATIONS = (
-    "nu uitati sa va abonati", "multumesc pentru vizionare", "multumim pentru vizionare", "subtitrare", "subtitrari", "traducerea si adaptarea",
-    "субтитры", "спасибо за просмотр", "продолжение следует",
-    "gracias por ver", "gracias por vernos", "suscribete", "no olvides suscribirte", "subtitulos realizados por", "subtitulado por", "amara.org",
-    "thanks for watching", "thank you for watching", "subscribe to the channel", "please subscribe", "subtitles by",
-)
-_GENERIC = frozenset({"thank", "you", "i", "m", "sorry", "music", "gracias", "si", "ok"})  # the short words Whisper writes for noise (normalised, "I'm sorry" is i m sorry)
 _PEAK = re.compile(r"max_volume:\s*(-inf|-?[\d.]+) dB")
 _GEMINI_PROMPT = (
     "Transcribe this entire recording verbatim, from the first second to the last, in the original language(s) as spoken. "
     "Start a new line at least every 30 seconds with a timestamp [mm:ss]. Do not skip, summarize or translate anything; continue until the audio ends. "
+    "When more than one person speaks, start each turn with the speaker's name if it is said, else with a label (Speaker 1, Speaker 2), and keep one label per voice from start to end. "
     "If there is no intelligible speech, output only [00:00]: never invent text for silence, music or noise."
 )
+_GEMINI_LANGUAGES = " The audio may be Spanish, Romanian or English, or a mix of them, often within the same sentence."  # no detection step
 
 
 def _gemini_language_hint(language: str | None) -> str:
-    """One language: as given; a comma list: speakers who mix them, which stopped the model inventing a third language on a real Spanish/Romanian call."""
+    """Always the Spanish/Romanian/English sentence; one given language is its main one, a comma list names the speakers' mix (which stopped the model inventing a third language on a real es/ro call)."""
     names = [n.strip() for n in (language or "").split(",") if n.strip()]
     if len(names) < 2:  # noqa: PLR2004
-        return f" The language is {names[0]}." if names else ""
+        return _GEMINI_LANGUAGES + (f" The main language is {names[0]}." if names else "")
     return f" Speakers use {', '.join(names[:-1])} and {names[-1]} (ISO codes or names), often mixed in the same sentence."
 
 
@@ -319,7 +316,7 @@ async def _gemini_call(key: str, url: str, data: bytes, timeout: float) -> dict[
         status, headers, body = await asyncio.to_thread(_gemini_http, "POST", url, {"x-goog-api-key": key, "Content-Type": "application/json"}, data, timeout)
     except OSError as exc:
         if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
-            raise ProviderError(f"Gemini did not answer in {timeout:.0f} s", 4, "write_unverified", billed=None, wait=_GEMINI_SLOW_COOL) from exc
+            raise ProviderError(f"Gemini did not answer in {timeout:.0f} s", 4, "write_unverified", billed=None) from exc
         if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError)):
             raise ProviderError(f"Gemini unreachable, nothing sent ({_redact(str(exc))})", 4, "unavailable", billed=False) from exc
         raise ProviderError(f"request sent, answer lost ({_redact(str(exc))})", 4, "write_unverified", billed=None) from exc
@@ -356,14 +353,6 @@ def _gemini_problem(text: str, finish: str | None, seconds: float) -> str | None
     return None
 
 
-def _is_speech(text: str) -> bool:
-    """True when a second opinion reads as speech: no listed Whisper phrase and at least 2 words outside ``_GENERIC``. Whisper invents ".", "Thank you.", "Music", "Sí. Gracias." on noise; advisory like the app's list, so a real one-word answer is lost too."""
-    plain = unicodedata.normalize("NFD", _STAMP.sub("", text).lower())
-    plain = " ".join("".join(c if c.isalnum() or c == "." else " " for c in plain if not unicodedata.category(c).startswith("M")).split())
-    words = [w for w in (w.strip(".") for w in plain.split()) if w and w not in _GENERIC]
-    return len(words) >= 2 and not any(phrase in plain for phrase in _HALLUCINATIONS)  # noqa: PLR2004
-
-
 def _gemini_text(body: dict[str, Any], seconds: float) -> str:
     """The transcript of a generateContent reply (stamps and tags still in), or a ProviderError when the model blocked it or it fails _gemini_problem."""
     candidates = body.get("candidates")
@@ -378,11 +367,6 @@ def _gemini_text(body: dict[str, Any], seconds: float) -> str:
     if problem := _gemini_problem(text, candidate.get("finishReason"), seconds):
         raise ProviderError(f"Gemini answer discarded: {problem}", 4, "incomplete", billed=True)
     return text
-
-
-def _words_only(text: str, *, timestamps: bool) -> str:
-    """The spoken column of ``start<TAB>end<TAB>text`` rows (timestamps), else ``text``: the numbers must not count as words."""
-    return "\n".join(row.split("\t", 2)[-1] for row in text.splitlines()) if timestamps else text
 
 
 def _gemini_output(text: str, seconds: float, *, timestamps: bool) -> str:
@@ -400,10 +384,12 @@ def _gemini_output(text: str, seconds: float, *, timestamps: bool) -> str:
 
 
 def gemini_windows(duration: float) -> list[tuple[float, float]]:
-    """Consecutive pieces of at most 600 s (the longest the model followed to the end); a last piece under 30 s joins the one before."""
-    count = max(1, math.ceil(duration / _GEMINI_PIECE_SECONDS))
+    """One window up to an hour, else consecutive pieces of 30 min; a last piece under 30 s joins the one before."""
+    if duration <= _GEMINI_WHOLE_SECONDS:
+        return [(0, duration)]
+    count = math.ceil(duration / _GEMINI_PIECE_SECONDS)
     windows = [(i * _GEMINI_PIECE_SECONDS, min((i + 1) * _GEMINI_PIECE_SECONDS, duration)) for i in range(count)]
-    if count > 1 and windows[-1][1] - windows[-1][0] < _GEMINI_MIN_PIECE_SECONDS:
+    if windows[-1][1] - windows[-1][0] < _GEMINI_MIN_PIECE_SECONDS:
         windows[-2:] = [(windows[-2][0], duration)]
     return windows
 
@@ -431,14 +417,14 @@ async def _cut_copy(source: Path, start: float, end: float, suffix: str) -> Path
     return output
 
 
-async def _gemini_slot(models: dict[str, int], *, patient: bool = False) -> tuple[str, str]:
-    """(key name, model) of the best model with a usable key, on the key whose next slot for it comes first, the slot reserved; a short cool-down of every pair is waited out. A patient run ignores the ``slow`` cool-downs of fast callers."""
+async def _gemini_slot(models: dict[str, int]) -> tuple[str, str]:
+    """(key name, model) of the best model with a usable key, on the key whose next slot for it comes first, the slot reserved; a short cool-down of every pair is waited out."""
     while True:
         live = {m: [r for r in groq_keys.status("gemini", m) if r["present"] and r["reason"] != "refused"] for m in models}
         if not any(live.values()):
             raise ProviderError(f"no usable Gemini key: none set or all refused ({', '.join(gemini_key_names())}); nothing sent", 3, "auth", billed=False)
         for model, rpm in models.items():
-            ready = [r["name"] for r in live[model] if not r["cooling"] or (patient and r["reason"] == "slow")]
+            ready = [r["name"] for r in live[model] if not r["cooling"]]
             if ready:
                 name = min(ready, key=lambda n: _gemini_next.get((n, model), 0.0))
                 now = time.monotonic()
@@ -448,7 +434,7 @@ async def _gemini_slot(models: dict[str, int], *, patient: bool = False) -> tupl
                 return name, model
         soon = min(r["seconds_left"] for rows in live.values() for r in rows)
         if soon > _GEMINI_MAX_COOL_WAIT:
-            raise ProviderError(f"every Gemini key is cooling on every model, next in {soon} s; nothing sent", 5, "rate_limited", billed=False)
+            raise ProviderError(f"every Gemini key is cooling on {', '.join(models)}, next in {soon} s; nothing sent", 5, "rate_limited", billed=False)
         await asyncio.sleep(soon)
 
 
@@ -459,124 +445,92 @@ async def _is_silent(path: Path) -> bool:
     return bool(found) and float(found[1]) < _SILENT_PEAK_DB
 
 
-async def _gemini_piece_text(source: Path, start: float, end: float, suffix: str, mime: str, options: TranscribeOptions) -> tuple[str, str]:
-    """One piece through Gemini: stamped text and the model that gave it. Never sleeps to retry: a 429 cools that key for that model and rotates, a refused key is retired for that model,
-    a 404 cools the pair until midnight Pacific, an answer not in time cools the model on every key; any failure steps down to the next model, and the last one's is raised."""
-    piece = await _cut_copy(source, start, end, suffix)
-    try:
-        if await _is_silent(piece):
-            log.info("Gemini piece %.0f-%.0f s is silent: nothing sent", start, end)
-            return "", ""  # no text, no model: the Whisper engines and Gemini all invent sentences for silence
-        audio = await asyncio.to_thread(piece.read_bytes)
-    finally:
-        await asyncio.to_thread(piece.unlink, missing_ok=True)
-    if len(audio) > _GEMINI_INLINE_MAX:  # shortcut: no Files API, a lossless piece this big goes to the next provider
-        raise ProviderError(f"piece is {len(audio) // 2**20} MB, too large for an inline request; nothing sent", 4, "rejected", billed=False)
-    prompt = _GEMINI_PROMPT + _gemini_language_hint(options.language) + (f" Names and terms that may appear: {options.prompt}." if options.prompt else "")
-    payload = json.dumps({
-        "contents": [{"parts": [{"inline_data": {"mime_type": mime, "data": base64.b64encode(audio).decode()}}, {"text": prompt}]}],
-        "generationConfig": {"temperature": 0, "maxOutputTokens": 65536},
-    }).encode()
-    models = gemini_models(options.model)
-    # shortcut: fast = a guess from the measurements (lite 1.5 s for 23 s, big models 80-200 s); patient = 3x the slowest measured, for background callers that want the best model
-    timeout = max(600, 3 * (end - start)) if options.patient else min(300, 10 + (end - start) / 2)
+async def _gemini_ask(model: str, rpm: int, url: str, payload: bytes, seconds: float) -> str:
+    """One piece of ``seconds`` through ``model`` and no other: the transcript with stamps and tags still in. A 429 cools that key for that model and the next key serves, a refused key is retired for that model,
+    a 404 cools the pair until midnight Pacific; a 5xx, a lost answer or no answer in time waits (10 s, doubling) and asks again. Raises when this model cannot finish: every key cooling, an answer that cannot be trusted, a rejected request, too many tries."""
+    timeout = min(1800, max(300, seconds))  # shortcut: a guess from the measurements (100-230 s for 600 s on a saturated big model, 23 s for 32 min on a free one); upgrade when a long call times out
+    tries = 0
     while True:
-        name, model = await _gemini_slot(models, patient=options.patient)
+        name, _ = await _gemini_slot({model: rpm})
         try:
-            url = f"{_GEMINI_ROOT}/v1beta/models/{model}:generateContent"
-            return _gemini_text(await _gemini_call(os.environ[name].strip(), url, payload, timeout), end - start), model
+            return _gemini_text(await _gemini_call(os.environ[name].strip(), url, payload, timeout), seconds)
         except ProviderError as exc:
+            tries += 1
             if exc.kind == "rate_limited":
-                log.warning("Gemini key %s, %s: quota, cooled %d s; trying the next key or model", name, model, groq_keys.cool(name, exc.wait or 60, "rate_limited", "gemini", model))
+                log.warning("Gemini key %s, %s: quota, cooled %d s; trying the next key", name, model, groq_keys.cool(name, exc.wait or 60, "rate_limited", "gemini", model))
             elif exc.kind == "auth":
                 log.warning("Gemini key %s refused on %s: retired for a day", name, model)
                 groq_keys.cool(name, 86400, "refused", "gemini", model)
-            elif exc.kind == "rejected":
-                if not exc.wait:
-                    raise
-                log.warning("Gemini key %s, %s: not available, cooled until midnight Pacific; trying the next key or model", name, model)
+            elif exc.kind == "rejected" and exc.wait:
+                log.warning("Gemini key %s, %s: not available, cooled until midnight Pacific; trying the next key", name, model)
                 groq_keys.cool(name, exc.wait, "missing", "gemini", model)
-            else:  # model-wide (5xx, no answer in time, invalid answer, network): the next model, no waiting
-                log.warning("Gemini piece %.0f-%.0f s on %s: %s", start, end, model, exc)
-                for key_name in gemini_key_names() if exc.wait and not options.patient else ():  # a patient run steps down for this piece only: it must not demote the model for fast callers
-                    groq_keys.cool(key_name, exc.wait, "slow", "gemini", model)
-                del models[model]
-                if not models:
-                    raise
+            elif exc.kind in ("write_unverified", "unavailable"):
+                log.warning("Gemini %s: %s; asking again", model, exc)
+                await asyncio.sleep(min(120, _GEMINI_BACKOFF * 2 ** (tries - 1)))
+            else:
+                raise
+            if tries >= _GEMINI_ATTEMPTS:
+                raise
 
 
-async def _piece_via_rest(
-    source: Path, get_flac: Callable[[], Awaitable[Path]], window: tuple[float, float], rest: tuple[str, ...], options: TranscribeOptions
-) -> tuple[str, str, str]:
-    """The piece alone through ``rest``: text, provider and model."""
-    piece = await _cut(await get_flac(), *window)
-
-    async def piece_flac() -> Path:
-        return piece
-
-    try:
-        return await _run_chain(source, piece_flac, rest, options)
-    finally:
-        await asyncio.to_thread(piece.unlink, missing_ok=True)
+def _gemini_prompt(options: TranscribeOptions, before: str, speakers: list[str]) -> str:
+    """The prompt of one request; ``before`` is the end of the piece before (empty for the first)."""
+    prompt = _GEMINI_PROMPT + _gemini_language_hint(options.language) + (f" Names and terms that may appear: {options.prompt}." if options.prompt else "")
+    if not before:
+        return prompt
+    return f"{prompt} This is the next part of the same recording, starting at 00:00. Speakers so far: {', '.join(speakers) or 'none named'}; keep their names. The part before it ended with these lines, which you must not repeat:\n{before}"
 
 
-async def _gemini_piece(  # noqa: PLR0913
-    source: Path, get_flac: Callable[[], Awaitable[Path]], window: tuple[float, float], label: str, codec: tuple[str, str],
-    options: TranscribeOptions, rest: tuple[str, ...], gate: asyncio.Semaphore,
-) -> tuple[str, str, str]:
-    """One piece: text on the whole recording's clock, provider and model. A piece Gemini fails goes down ``rest`` alone, and so does one with sound that Gemini says has no words (a second opinion)."""
-    start, end = window
-    async with gate:
+async def _gemini_model_run(source: Path, model: str, rpm: int, codec: tuple[str, str], windows: list[tuple[float, float]], options: TranscribeOptions) -> str:
+    """The whole recording on ``model`` alone: one request when there is one window, else the windows in order, each told the last lines and speaker names of the one before. A piece too big for an inline request is halved."""
+    pending, parts, before, speakers = list(windows), [], "", []
+    url = f"{_GEMINI_ROOT}/v1beta/models/{model}:generateContent"
+    while pending:
+        start, end = pending.pop(0)
+        piece = await _cut_copy(source, start, end, codec[0])
         try:
-            (text, model), name = await _gemini_piece_text(source, start, end, *codec, options), PROVIDER_GEMINI
-            text = _gemini_output(text, end - start, timestamps=options.timestamps)
-        except _TRANSCRIBE_ERRORS as exc:
-            if not rest:
-                raise
-            log.warning("[CORE] piece %s: gemini failed (%s), falling back to %s", label, exc, ",".join(rest))
-            try:
-                text, name, model = await _piece_via_rest(source, get_flac, window, rest, options)
-            except _TRANSCRIBE_ERRORS as fallback:
-                fallback.args = (f"gemini: {exc} | {fallback}",)
-                raise
-        else:
-            # model is "" for a silent piece, which stays empty. The local engine is left out: too slow for a long run (a caller's time limit) and its errors are not covered by the phrase list
-            asked = tuple(p for p in rest if p != PROVIDER_LOCAL)
-            if model and asked and not text.strip():
-                verdict = "kept empty"
-                try:  # vad: Cloudflare drops what is not speech before it can invent words for it
-                    heard = await _piece_via_rest(source, get_flac, window, asked, replace(options, vad=True))
-                except _TRANSCRIBE_ERRORS as exc:
-                    verdict += f", the second opinion failed ({type(exc).__name__} kind={getattr(exc, 'kind', None)} billed={getattr(exc, 'billed', None)})"
-                else:
-                    if _is_speech(_words_only(heard[0], timestamps=options.timestamps)):
-                        (text, name, model), verdict = heard, f"second opinion from {heard[1]} kept"
-                    else:
-                        verdict += ", the second opinion has no real words"
-                log.info("[CORE] piece %s: gemini heard no words, %s", label, verdict)
-        log.info("[CORE] piece %s (%.0f-%.0f s): %s", label, start, end, name)
-        return (_shift_tsv(text, start) if options.timestamps else text), name, model
+            if await _is_silent(piece):
+                log.info("Gemini piece %.0f-%.0f s is silent: nothing sent", start, end)
+                continue  # no text: the Whisper engines and Gemini all invent sentences for silence
+            audio = await asyncio.to_thread(piece.read_bytes)
+        finally:
+            await asyncio.to_thread(piece.unlink, missing_ok=True)
+        if len(audio) > _GEMINI_INLINE_MAX:  # shortcut: no Files API, a piece this big (a video's audio, lossless) is halved
+            if end - start < 2 * _GEMINI_MIN_PIECE_SECONDS:
+                raise ProviderError(f"piece {start:.0f}-{end:.0f} s is {len(audio) // 2**20} MB, too large for an inline request; nothing sent", 4, "rejected", billed=False)
+            pending[:0] = [(start, (start + end) / 2), ((start + end) / 2, end)]
+            continue
+        payload = json.dumps({
+            "contents": [{"parts": [{"inline_data": {"mime_type": codec[1], "data": base64.b64encode(audio).decode()}}, {"text": _gemini_prompt(options, before, speakers)}]}],
+            "generationConfig": {"temperature": 0, "maxOutputTokens": 65536},
+        }).encode()
+        text = await _gemini_ask(model, rpm, url, payload, end - start)
+        plain = _gemini_output(text, end - start, timestamps=False)
+        before, speakers = "\n".join(plain.splitlines()[-_GEMINI_CONTEXT_LINES:]), list(dict.fromkeys([*speakers, *_SPEAKER.findall(plain)]))[:8]
+        out = _gemini_output(text, end - start, timestamps=options.timestamps)
+        parts.append(_shift_tsv(out, start) if options.timestamps else out)
+    return "\n".join(part.strip() for part in parts if part.strip())
 
 
-async def _gemini_pieces(
-    source: Path, get_flac: Callable[[], Awaitable[Path]], options: TranscribeOptions, rest: tuple[str, ...]
-) -> tuple[str, str, str]:
-    """The recording in pieces of at most 600 s, at most 4 at once; text, providers and models used (a piece Gemini failed names its fallback)."""
+async def _gemini_run(source: Path, get_flac: Callable[[], Awaitable[Path]], options: TranscribeOptions) -> tuple[str, str, str]:
+    """Text, provider and model: the whole recording on the best Gemini model; a model that cannot finish is dropped and the WHOLE recording restarts on the next, so one output never mixes models."""
     if not any(row["present"] for row in groq_keys.status("gemini")):
         raise ProviderError(f"no Gemini key is set: put the names of the keys in TRANSCRIBE_GEMINI_KEYS ({', '.join(gemini_key_names())}); nothing sent", 3, "auth", billed=False)
-    codec = await _gemini_codec(source)
-    windows = gemini_windows(await get_duration(source))
-    gate = asyncio.Semaphore(_GEMINI_CONCURRENCY)
-    tasks = [asyncio.ensure_future(_gemini_piece(source, get_flac, w, f"{i}/{len(windows)}", codec, options, rest, gate)) for i, w in enumerate(windows, 1)]
     try:
-        results = await asyncio.gather(*tasks)
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
-    text = "\n".join(part.strip() for part, _, _ in results if part.strip())
-    return text, ",".join(dict.fromkeys(r[1] for r in results)), ",".join(dict.fromkeys(r[2] for r in results if r[2]))
+        codec = await _gemini_codec(source)
+    except ProviderError:  # a codec Gemini does not take: the lossless FLAC the other engines use
+        source, codec = await get_flac(), (".flac", "audio/flac")
+    windows = gemini_windows(await get_duration(source))
+    failures: list[str] = []
+    for model, rpm in gemini_models(options.model).items():
+        try:
+            return await _gemini_model_run(source, model, rpm, codec, windows, options), PROVIDER_GEMINI, model
+        except ProviderError as exc:
+            failures.append(f"{model}: {exc}")
+            log.warning("Gemini %s cannot finish this recording: %s", model, exc)
+            last = exc
+    last.args = (" | ".join(failures),)  # one message names every model that failed
+    raise last
 
 
 class _LocalGate:
@@ -843,18 +797,25 @@ class TranscribeOptions:
     model: str | None = None  # explicit --model (needs a single provider); None = each provider's default
     timestamps: bool = False  # provider segments -> timed .md lines plus a sibling .srt
     output_name: str | None = None  # `-o FILE.md` with one source: this name instead of <stem>__<sha256-12>.md
-    providers: tuple[str, ...] = (PROVIDER_CF, PROVIDER_LOCAL)  # the chain, tried in order
+    providers: tuple[str, ...] = (PROVIDER_GEMINI,)  # the chain, tried in order; each member restarts the whole recording
     provider: str = PROVIDER_CF  # the chain member being tried (set per attempt)
     vad: bool = False
-    patient: bool = False  # --patient / TRANSCRIBE_GEMINI_PATIENT=1: wait for the best Gemini model, never write or obey the shared "slow" cool-down
     allow_empty: bool = False  # --allow-empty: a recording without speech is a result (nothing written), not an error
 
 
-def _chain(raw: str | None) -> tuple[str, ...]:
-    names = tuple(n.strip() for n in (raw or optional_text("TRANSCRIBE_PROVIDERS") or DEFAULT_PROVIDERS).split(",") if n.strip())
+def _whisper_language(language: str | None) -> bool:
+    """True for one explicit language code that is not Romanian (Whisper is poor on Romanian): the only case where Whisper may follow Gemini on its own."""
+    code = (language or "").strip().lower().split("-")[0]
+    return bool(code) and "," not in code and code not in ("ro", "ron", "rum")
+
+
+def _chain(raw: str | None, language: str | None = None) -> tuple[str, ...]:
+    """The ordered providers: ``raw`` (--provider) or TRANSCRIBE_PROVIDERS as the operator wrote it, else Gemini, plus Cloudflare then Groq Whisper when the caller passed an explicit ``language`` that is not Romanian."""
+    default = f"{DEFAULT_PROVIDERS},{PROVIDER_CF},{PROVIDER_GROQ}" if _whisper_language(language) else DEFAULT_PROVIDERS
+    names = tuple(n.strip() for n in (raw or optional_text("TRANSCRIBE_PROVIDERS") or default).split(",") if n.strip())
     unknown = [n for n in names if n not in (PROVIDER_CF, PROVIDER_LOCAL, PROVIDER_GROQ, PROVIDER_GEMINI)]
     if unknown or not names or len(set(names)) != len(names):
-        message = f"provider list {raw or DEFAULT_PROVIDERS!r} must name each of cloudflare, local, groq, gemini at most once"
+        message = f"provider list {raw or default!r} must name each of cloudflare, local, groq, gemini at most once"
         raise ValueError(message)
     return names
 
@@ -1066,13 +1027,13 @@ async def _transcribe_with(flac: Path, name: str, options: TranscribeOptions) ->
 async def _run_chain(
     source: Path, get_flac: Callable[[], Awaitable[Path]], providers: tuple[str, ...], options: TranscribeOptions
 ) -> tuple[str, str, str]:
-    """Text, provider and model of the first of ``providers`` that succeeds; the last failure is raised. Gemini works on ``source`` in pieces, the rest on the FLAC."""
+    """Text, provider and model of the first of ``providers`` that succeeds; the last failure is raised. Gemini works on ``source`` (the whole recording on one model), the rest on the FLAC."""
     failures: list[str] = []
-    for i, name in enumerate(providers):
+    for name in providers:
         step = replace(options, provider=name)
         try:
             if name == PROVIDER_GEMINI:
-                return await _gemini_pieces(source, get_flac, step, providers[i + 1 :])
+                return await _gemini_run(source, get_flac, step)
             return await _transcribe_with(await get_flac(), source.name, step), name, _model_of(step)
         except _TRANSCRIBE_ERRORS as exc:
             failures.append(f"{name}: {exc}")
@@ -1547,7 +1508,7 @@ async def _plan_one(
             if opts.vad:
                 request["vad_filter"] = True
         elif name == PROVIDER_GEMINI:
-            request = {"model": _model_of(step), "audio": "original audio stream-copied in pieces of at most 600 s, inline base64", "prompt": "[built in]"}
+            request = {"model": _model_of(step), "audio": "original audio stream-copied, the whole recording in one request up to 1 h else in 30-min pieces, inline base64", "prompt": "[built in]"}
         else:
             request = {"command": "TRANSCRIBE_LOCAL_CMD"}
         entry["provider"], entry["model"], entry["provider_request"] = name, _model_of(step), request
@@ -1685,14 +1646,14 @@ def _doctor() -> dict[str, Any]:
     epilog=(
         "[bold]Output:[/bold] [cyan]$XDG_DATA_HOME/transcribe/{stem}__{sha256-12}.md[/cyan] "
         "(deterministic per source)\n"
-        "[bold]--provider:[/bold] cloudflare,local by default (Cloudflare under a local spend cap, then a local engine); groq (keys rotated, TRANSCRIBE_GROQ_KEYS) and gemini (keys rotated, TRANSCRIBE_GEMINI_KEYS; models in order, TRANSCRIBE_GEMINI_MODELS; 10-min pieces, stamped) only when named or set in TRANSCRIBE_PROVIDERS.\n"
+        "[bold]Engine:[/bold] Google Gemini only, one model from start to end of an audio (keys rotated, TRANSCRIBE_GEMINI_KEYS; models in order, TRANSCRIBE_GEMINI_MODELS; a model that cannot finish restarts the whole audio on the next); under 1 h in one request, longer in 30-min pieces on the same model; no language detection, the prompt says Spanish, Romanian, English or a mix. "
+        "Whisper (cloudflare, then groq) follows only when --lang is one code that is not Romanian (--lang es); --provider or TRANSCRIBE_PROVIDERS overrides the chain.\n"
         "[bold]--text:[/bold] print just the transcript on stdout.\n"
-        "[bold]--model:[/bold] model id of the one provider named by --provider (for gemini it replaces the model chain).\n"
+        "[bold]--model:[/bold] model id of the one provider named by --provider (for gemini it replaces the model chain; the .md header names the model that wrote it).\n"
         "[bold]--context:[/bold] names/jargon for spelling bias (≤224 tokens).\n"
         "[bold]--force:[/bold] re-processes existing outputs and keeps the previous one "
         "as [cyan]<output>.prevN[/cyan] — never deletes.\n"
-        "[bold]Cost:[/bold] a plain run uploads media to Cloudflare Workers AI within the spend cap "
-        "(TRANSCRIBE_CF_MONTHLY_CAP_USD), else runs the local engine; sources with a finished output are "
+        "[bold]Cost:[/bold] a plain run uploads the audio to Google Gemini (free keys); sources with a finished output are "
         "skipped; [cyan]--dry-run[/cyan] previews provider, seconds and cost without any API call.\n\n"
         "[bold]Health check:[/bold] [cyan]transcribe doctor [--live] [--json][/cyan] (offline: ffmpeg, "
         "secret names, paths, cool-down, Cloudflare budget; [cyan]--live[/cyan] adds one free Groq GET /models, no audio)\n\n"
@@ -1706,7 +1667,7 @@ def _doctor() -> dict[str, Any]:
 def transcribe(
     paths: Annotated[list[Path], typer.Argument(help="Audio/video/PDF files or folders")],
     lang: Annotated[
-        str, typer.Option("--lang", "-l", help="ISO language hint, e.g. es/ro/en; a comma list (es,ro) for speakers who mix them (Gemini hint; others auto-detect). Default: TRANSCRIBE_LANG")
+        str, typer.Option("--lang", "-l", help="Optional: one code (es) also lets Whisper follow Gemini unless it is ro; a comma list (es,ro) tells Gemini the speakers mix them. Default: none (Gemini is told es/ro/en or a mix)")
     ] = "",
     context: Annotated[
         str, typer.Option("--context", "-c", help="Names/jargon to bias spelling (≤224 tok)")
@@ -1715,7 +1676,7 @@ def transcribe(
         str | None,
         typer.Option(
             "--provider",
-            help="Comma list overriding TRANSCRIBE_PROVIDERS (default cloudflare,local): cloudflare, local, groq, gemini (opt-in)",
+            help="Comma list overriding TRANSCRIBE_PROVIDERS (default gemini): gemini, cloudflare, groq, local",
         ),
     ] = None,
     model: Annotated[str | None, typer.Option("--model", help="Model id of the one provider named by --provider")] = None,
@@ -1760,13 +1721,6 @@ def transcribe(
             help="Audio/video: timestamps (hh:mm:ss per segment) in the .md plus a .srt subtitle file next to it",
         ),
     ] = False,
-    patient: Annotated[
-        bool,
-        typer.Option(
-            "--patient",
-            help="Gemini: wait up to max(600 s, 3x the audio) for the best model instead of stepping down after ~10 s + half the audio; for background callers. Default: TRANSCRIBE_GEMINI_PATIENT=1",
-        ),
-    ] = False,
     allow_empty: Annotated[
         bool,
         typer.Option(
@@ -1783,7 +1737,7 @@ def transcribe(
     if out_dir.suffix.lower() == ".md":
         output_name, out_dir = out_dir.name, out_dir.parent
     try:
-        providers = _chain(provider)
+        providers = _chain(provider, lang)
         flag_error = (
             "--model needs --provider naming exactly one provider" if model and len(providers) != 1
             else f"Cloudflare spend estimates support only {CF_DEFAULT_MODEL}"
@@ -1820,7 +1774,6 @@ def transcribe(
         provider=providers[0],
         vad=vad,
         allow_empty=allow_empty,
-        patient=patient or optional_text("TRANSCRIBE_GEMINI_PATIENT") == "1",
     )
 
     if dry_run:
