@@ -92,6 +92,17 @@ def test_usage_errors(cli, capsys):
     assert envelope(capsys)["error"]["code"] == "usage"
 
 
+def test_usage_hint_and_aliases(cli, capsys):
+    assert cli(str(cli.tone), "--lagn", "es", "--json") == 2
+    error = envelope(capsys)["error"]
+    assert "--lagn" in error["message"] and error["next_step"].startswith("Did you mean `transcribe ") and "--lang" in error["next_step"]
+    assert cli(str(cli.tone), "-l", "es", "--json") == 0
+    capsys.readouterr()
+    assert cli(str(cli.tone), "--language", "es", "--no-cache", "--json") == 0  # --language is --lang, --no-cache is --force
+    assert len(cli.uploads) == 2
+    capsys.readouterr()
+
+
 def test_auth_error_exit_3(cli, capsys):
     assert cli(str(cli.tone), "--json", groq=status_error(openai.AuthenticationError, 401)) == 3
     assert envelope(capsys)["outcome"] == "auth"

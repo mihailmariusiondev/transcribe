@@ -35,8 +35,8 @@ pages identified.
 
 `--out` accepts a directory or a Markdown filename for a single source.
 Default filenames use the source name and a hash. Finished matching
-outputs are skipped. `--force` preserves the old version with a `.prevN`
-suffix. The metadata header records the source digest, engine and completion
+outputs are skipped. `--force` (also `--no-cache`) preserves the old version with a `.prevN`
+suffix. `--language` is accepted for `--lang`; a usage error under `--json` names the bad option and `error.next_step` carries the corrected command. The metadata header records the source digest, engine and completion
 status. Treat that header as local data if it contains private paths or hints.
 
 `--text` prints one transcript to stdout and still writes the Markdown.

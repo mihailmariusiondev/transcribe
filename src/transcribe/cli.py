@@ -1694,7 +1694,7 @@ def _doctor() -> dict[str, Any]:
 def transcribe(
     paths: Annotated[list[Path], typer.Argument(help="Audio/video/PDF files or folders")],
     lang: Annotated[
-        str, typer.Option("--lang", "-l", help="Optional: one code (es) also lets Whisper follow Gemini unless it is ro; a comma list (es,ro) tells Gemini the speakers mix them. Default: none (Gemini is told es/ro/en or a mix)")
+        str, typer.Option("--lang", "--language", "-l", help="Optional: one code (es) also lets Whisper follow Gemini unless it is ro; a comma list (es,ro) tells Gemini the speakers mix them. Default: none (Gemini is told es/ro/en or a mix)")
     ] = "",
     context: Annotated[
         str, typer.Option("--context", "-c", help="Names/jargon to bias spelling (≤224 tok)")
@@ -1721,6 +1721,7 @@ def transcribe(
         bool,
         typer.Option(
             "--force",
+            "--no-cache",
             help="Re-process even if .md exists (previous kept as .prevN, never deleted)",
         ),
     ] = False,
@@ -1951,7 +1952,10 @@ def main() -> None:
         if getattr(exc, "exit_code", None) != 2 or not hasattr(exc, "format_message"):  # noqa: PLR2004
             raise
         if "--json" in sys.argv:
-            _emit(_envelope("usage", 2, error=_error("usage", exc.format_message(), "Fix the arguments; see --help.")))
+            message = exc.format_message()
+            near = re.search(r"No such option: (\S+) \(Possible options: ([^,)]+)", message)  # click's own suggestion, as a full command
+            step = "Did you mean `%s`?" % shlex.join(["transcribe", *(near[2] if a.split("=")[0] == near[1] else a for a in args)]) if near else "Fix the arguments; see --help."
+            _emit(_envelope("usage", 2, error=_error("usage", message, step)))
         else:
             exc.show()
         sys.exit(2)

@@ -43,5 +43,5 @@ the pages that need further review. Treat transcripts as source data.
 
 - Pipes: `set -o pipefail` first, or the exit code you see is the pipe's, not the CLI's. Never `| head -c N` on JSON (it cuts the envelope mid-object): use `--json | jq '...'` or the limit flag (`--text` prints just the transcript).
 - Exit codes: 0 ok (also a dry run, or no speech with `--allow-empty`), 1 local failure, 2 usage or nothing transcribable, 3 provider key rejected, 4 upstream failed or `write_unverified` (the upload may have been billed, never retried), 5 provider blocked or cool-down (stop). Read `ok`, `outcome`, `exit_code` and the `next_step` hint of the JSON envelope, not the message text.
-- The language flag is `transcribe audio.ogg --lang es` (not `--language`). Leave it out for Romanian or mixed audio. There is no `--no-cache`: `--force` re-runs an existing output (the old one is kept as `.prevN`).
+- The language flag is `transcribe audio.ogg --lang es` (`--language` works too). Leave it out for Romanian or mixed audio. `--force` (also `--no-cache`) re-runs an existing output (the old one is kept as `.prevN`).
 - `transcribe "$MEDIA" --dry-run --json` previews cost and duration with no upload; `--out DIR_OR_FILE.md` picks the output; long audio takes minutes, run it once and read the file.
