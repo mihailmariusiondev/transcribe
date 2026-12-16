@@ -79,7 +79,6 @@ _GEMINI_ATTEMPTS = 6  # requests one piece may use on one model (keys rotated, w
 _GEMINI_CONTEXT_LINES = 8  # lines of the piece before given to the next one
 _GEMINI_TAIL_SECONDS = 120  # sound this long after the last stamp of an answer means the model stopped early: it cannot finish
 _retry_clock = time.monotonic  # the retry budget of one piece; tests replace it
-_GEMINI_BUSY = ("write_unverified", "unavailable")  # no answer in time, a lost answer or a 5xx: the model is overloaded right now
 _GEMINI_BACKOFF = 10  # first wait after a 5xx or a lost answer, doubling up to 120 s
 _GEMINI_MAX_COOL_WAIT = 180  # a longer cool-down of every key makes this model fail: the whole audio restarts on the next one
 _SPEAKER = re.compile(r"^([^\W\d_][\w .'-]{0,30}):", re.MULTILINE)  # "Ana:" or "Speaker 1:" at the start of a line
@@ -469,9 +468,9 @@ async def _gemini_ask(model: str, rpm: int, url: str, payload: bytes, seconds: f
             elif exc.kind == "rejected" and exc.wait:
                 log.warning("Gemini key %s, %s: not available, cooled until midnight Pacific; trying the next key", name, model)
                 groq_keys.cool(name, exc.wait, "missing", "gemini", model)
-            elif exc.kind in _GEMINI_BUSY:  # an overloaded model: the next model gets its turn now, this one again on the next pass
-                log.warning("Gemini %s: %s; next model", model, exc)
-                raise
+            elif exc.kind in ("write_unverified", "unavailable"):
+                log.warning("Gemini %s: %s; asking again", model, exc)
+                await asyncio.sleep(min(120, _GEMINI_BACKOFF * 2 ** (tries - 1)))
             else:
                 raise
             if tries >= _GEMINI_ATTEMPTS or _retry_clock() >= give_up:
@@ -543,23 +542,15 @@ async def _gemini_run(source: Path, get_flac: Callable[[], Awaitable[Path]], opt
     windows = gemini_windows(await get_duration(source))
     give_up = _retry_clock() + 240 + 2 * windows[-1][1]  # one budget for the whole recording, all models together: a short note must end inside its caller's limit
     failures: list[str] = []
-    pending = list(gemini_models(options.model).items())
-    for turn in range(_GEMINI_ATTEMPTS):  # passes over the models still in play; a busy model stays for the next pass
-        if turn:
-            await asyncio.sleep(min(120, _GEMINI_BACKOFF * 2 ** (turn - 1)))
-        for model, rpm in list(pending):
-            if failures and _retry_clock() >= give_up:
-                break  # no time left to restart the whole audio on another model
-            try:
-                return await _gemini_model_run(source, model, rpm, codec, windows, options, give_up), PROVIDER_GEMINI, model
-            except ProviderError as exc:
-                failures.append(f"{model}: {exc}")
-                log.warning("Gemini %s cannot finish this recording: %s", model, exc)
-                last = exc
-                if exc.kind not in _GEMINI_BUSY:
-                    pending.remove((model, rpm))
-        if not pending or _retry_clock() >= give_up:
-            break
+    for model, rpm in gemini_models(options.model).items():
+        if failures and _retry_clock() >= give_up:
+            break  # no time left to restart the whole audio on another model
+        try:
+            return await _gemini_model_run(source, model, rpm, codec, windows, options, give_up), PROVIDER_GEMINI, model
+        except ProviderError as exc:
+            failures.append(f"{model}: {exc}")
+            log.warning("Gemini %s cannot finish this recording: %s", model, exc)
+            last = exc
     last.args = (" | ".join(failures),)  # one message names every model that failed
     raise last
 
