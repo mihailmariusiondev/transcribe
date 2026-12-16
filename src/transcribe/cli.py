@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import email.utils
+import glob
 import hashlib
 import json
 import math
@@ -48,7 +50,7 @@ from transcribe.runtime import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from openai import AsyncOpenAI
 
@@ -1295,6 +1297,7 @@ def _extract_pdf_text(src: Path, source_name: str) -> tuple[str, bool]:
 
 
 def _completed_output(path: Path, src: Path, digest: str, opts: TranscribeOptions) -> bool:
+    """A finished text of these bytes in the form asked for; the path they came from, the language and the context do not matter."""
     if not path.is_file():
         return False
     content = path.read_text(encoding="utf-8")
@@ -1310,14 +1313,64 @@ def _completed_output(path: Path, src: Path, digest: str, opts: TranscribeOption
     return bool(
         stored.get("complete")
         and stored.get("digest") == digest
-        and stored.get("source") == str(src.absolute())
         and (opts.model is None or is_pdf or stored.get("model") == opts.model)
-        and stored.get("language") == (opts.language or "auto")
-        and stored.get("context") == opts.prompt
         and bool(stored.get("timestamps")) == timed
         and (is_pdf or bool(stored.get("vad")) == opts.vad)
         and (not timed or path.with_suffix(".srt").is_file())
     )
+
+
+def _cached_output(dest: Path, src: Path, digest: str, opts: TranscribeOptions, out_dir: Path) -> Path | None:
+    """The finished text of these bytes: dest, else any `<name>__<hash12>.md` in the output or data directory."""
+    names = {p.name: p for d in (out_dir, DATA_DIR) for p in d.glob(f"*__{digest[:12]}.md")}
+    for path in (dest, *names.values()):
+        with contextlib.suppress(OSError, ValueError):  # a damaged candidate is not a hit
+            if _completed_output(path, src, digest, opts):
+                return path
+    return None
+
+
+def _external_text(src: Path, digest: str, opts: TranscribeOptions) -> str | None:
+    """Text of the same audio kept outside the cache by a recorder.
+
+    TRANSCRIBE_TEXT_DIRS lists roots (`:` separated, `~` and `*` allowed); a root holds `audio/<name>.<ext>`
+    and `texto/<name>.txt`. The pair counts when the audio has the same bytes as ``src``.
+    """
+    if opts.model or opts.timestamps or opts.vad or src.suffix.lower() in PDF_EXTENSIONS:
+        return None  # an external text is plain, unmodelled speech
+    size = src.stat().st_size
+    for pattern in (optional_text("TRANSCRIBE_TEXT_DIRS") or "").split(os.pathsep):
+        for root in glob.glob(os.path.expanduser(pattern.strip())) if pattern.strip() else ():
+            for audio in sorted(Path(root, "audio").glob("*")):
+                text = Path(root, "texto", f"{audio.stem}.txt")
+                if audio.is_file() and text.is_file() and audio.stat().st_size == size and _sha256(audio) == digest:
+                    body = text.read_text(encoding="utf-8").strip()
+                    if body:
+                        return body
+    return None
+
+
+def _write_output(dest: Path, meta: LedgerMeta, text: str, opts: TranscribeOptions) -> None:
+    """Write the ledger, keeping any previous file as .prevN; a named output also gets its cache entry."""
+    targets = [dest]
+    if opts.output_name and (cached := DATA_DIR / f"{meta.output}.md").resolve() != dest.resolve():
+        targets.append(cached)  # a file the user named is invisible to the hash lookup
+    for path in targets:
+        if path.exists():
+            log.info("--force: previous output retained at %s", backup_existing(path))
+        write_ledger_md_verified(path, meta, text)
+
+
+async def _known_output(
+    src: Path, digest: str, ident: str, dest: Path, opts: TranscribeOptions, out_dir: Path
+) -> Path | None:
+    """Where the text of these bytes already is (an external one is copied into the cache first), else None."""
+    found = await asyncio.to_thread(_cached_output, dest, src, digest, opts, out_dir)
+    if found is None and (text := await asyncio.to_thread(_external_text, src, digest, opts)):
+        meta = LedgerMeta(src, digest, ident, "external", "external", media_mime(src), opts.language or "auto", opts.prompt)
+        await asyncio.to_thread(_write_output, dest, meta, text, opts)
+        found = dest
+    return found
 
 
 def _report_related_outputs(directory: Path, src: Path, digest: str, destination: Path) -> None:
@@ -1371,6 +1424,34 @@ async def _snapshot_source(src: Path) -> tuple[Path, str]:
     return snapshot, digest
 
 
+_LOCK_WAIT_SECONDS = 1800  # a second run on the same audio waits this long for the first one's text
+_LOCK_POLL_SECONDS = 1.0
+_LOCK_MAX_AGE = 24 * 3600
+_SAME_BYTES: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+@contextlib.asynccontextmanager
+async def _lock_wait(path: Path, timeout: float) -> AsyncIterator[bool]:
+    """Hold the file lock, polling until ``timeout``; yields False if another process still holds it."""
+    deadline = time.monotonic() + timeout
+    while True:
+        with exclusive_file_lock(path, blocking=False) as acquired:
+            if acquired or time.monotonic() >= deadline:
+                yield acquired
+                return
+        await asyncio.sleep(_LOCK_POLL_SECONDS)
+
+
+def _prune_locks() -> None:
+    """The lock never deletes its file; drop the idle ones from earlier days (a held lock is skipped)."""
+    for lock in (CACHE_DIR / "locks").glob("*.lock"):
+        with contextlib.suppress(OSError, RuntimeError):
+            if time.time() - lock.stat().st_mtime > _LOCK_MAX_AGE:
+                with exclusive_file_lock(lock, blocking=False) as free:
+                    if free:
+                        lock.unlink()
+
+
 async def _transcribe_one(
     src: Path, opts: TranscribeOptions, out_dir: Path, sem: asyncio.Semaphore, *, force: bool
 ) -> _Result:
@@ -1380,55 +1461,52 @@ async def _transcribe_one(
             snapshot, digest = await _snapshot_source(src)
             ident = output_id(src, digest)
             dest = out_dir / (opts.output_name or f"{ident}.md")
-            if not force and await asyncio.to_thread(_completed_output, dest, src, digest, opts):
-                return _Result(src, _SKIPPED, str(dest))
-            with exclusive_file_lock(
-                CACHE_DIR / "locks" / f"{ident}.lock", blocking=False
-            ) as acquired:
-                if not acquired:
-                    return _Result(src, _ERROR, "running in another process: no output, rerun later")  # an empty result here would be stored as a finished transcript
-                # Re-check under the lock: another process may have written meanwhile.
-                if not force and await asyncio.to_thread(
-                    _completed_output, dest, src, digest, opts
-                ):
-                    return _Result(src, _SKIPPED, str(dest))
-                subtitles = None
-                provider = model = PROVIDER_PDF
-                pdf = snapshot.suffix.lower() in PDF_EXTENSIONS
-                if pdf:
-                    text, complete = await asyncio.to_thread(_extract_pdf_text, snapshot, src.name)
-                else:
-                    text, provider, model = await transcribe_path(snapshot, opts)
-                    complete = True
-                    subtitles = srt(text) if opts.timestamps else None
-                    if opts.timestamps:
-                        text = timed_markdown(text)
-                if not text.strip():
-                    return _Result(src, _OK, "") if opts.allow_empty else _Result(src, _ERROR, "empty transcription")
-                meta = LedgerMeta(
-                    src=src,
-                    digest=digest,
-                    output=ident,
-                    provider=provider,
-                    model=model,
-                    mime=media_mime(src),
-                    language=opts.language or "auto",
-                    context=opts.prompt,
-                    complete=complete,
-                    timestamps=opts.timestamps and not pdf,
-                    vad=opts.vad and not pdf,
-                )
-                if dest.exists():
-                    backup = await asyncio.to_thread(backup_existing, dest)
-                    log.info("--force: previous output retained at %s", backup)
-                if subtitles is not None:
-                    if dest.with_suffix(".srt").exists():
-                        await asyncio.to_thread(backup_existing, dest.with_suffix(".srt"))
-                    await asyncio.to_thread(atomic_text_write, dest.with_suffix(".srt"), subtitles)
-                if not opts.output_name:  # a file the user named sits among files that are not ours
-                    await asyncio.to_thread(_report_related_outputs, out_dir, src, digest, dest)
-                await asyncio.to_thread(write_ledger_md_verified, dest, meta, text)
-                return _Result(src, _OK if complete else _ERROR, str(dest))
+            # One run per byte content: the file lock is reentrant inside a process, so same bytes queue here first.
+            async with _SAME_BYTES[digest]:
+                known = None if force else await _known_output(src, digest, ident, dest, opts, out_dir)
+                if known:
+                    return _Result(src, _SKIPPED, str(known))
+                async with _lock_wait(CACHE_DIR / "locks" / f"{digest}.lock", _LOCK_WAIT_SECONDS) as acquired:
+                    if not acquired:
+                        return _Result(src, _ERROR, "running in another process: no output, rerun later")  # an empty result here would be stored as a finished transcript
+                    # Re-check under the lock: the process that held it may have written the text.
+                    known = None if force else await _known_output(src, digest, ident, dest, opts, out_dir)
+                    if known:
+                        return _Result(src, _SKIPPED, str(known))
+                    subtitles = None
+                    provider = model = PROVIDER_PDF
+                    pdf = snapshot.suffix.lower() in PDF_EXTENSIONS
+                    if pdf:
+                        text, complete = await asyncio.to_thread(_extract_pdf_text, snapshot, src.name)
+                    else:
+                        text, provider, model = await transcribe_path(snapshot, opts)
+                        complete = True
+                        subtitles = srt(text) if opts.timestamps else None
+                        if opts.timestamps:
+                            text = timed_markdown(text)
+                    if not text.strip():
+                        return _Result(src, _OK, "") if opts.allow_empty else _Result(src, _ERROR, "empty transcription")
+                    meta = LedgerMeta(
+                        src=src,
+                        digest=digest,
+                        output=ident,
+                        provider=provider,
+                        model=model,
+                        mime=media_mime(src),
+                        language=opts.language or "auto",
+                        context=opts.prompt,
+                        complete=complete,
+                        timestamps=opts.timestamps and not pdf,
+                        vad=opts.vad and not pdf,
+                    )
+                    if subtitles is not None:
+                        if dest.with_suffix(".srt").exists():
+                            await asyncio.to_thread(backup_existing, dest.with_suffix(".srt"))
+                        await asyncio.to_thread(atomic_text_write, dest.with_suffix(".srt"), subtitles)
+                    if not opts.output_name:  # a file the user named sits among files that are not ours
+                        await asyncio.to_thread(_report_related_outputs, out_dir, src, digest, dest)
+                    await asyncio.to_thread(_write_output, dest, meta, text, opts)
+                    return _Result(src, _OK if complete else _ERROR, str(dest))
         except ProviderError as exc:
             log.error("transcribe failed: %s: %s", src, exc)  # noqa: TRY400 -- the message is the whole story
             return _Result(src, _ERROR, str(exc), exc.exit_code, exc.kind, exc.billed)
@@ -1447,6 +1525,8 @@ async def _run(
     if any(m.suffix.lower() not in PDF_EXTENSIONS for m in targets):
         _load_secrets()
     _LocalGate.sem.clear()
+    _SAME_BYTES.clear()
+    _prune_locks()
     sem = asyncio.Semaphore(jobs)
     tasks = [_transcribe_one(m, opts, out_dir, sem, force=force) for m in targets]
     return await asyncio.gather(*tasks)
@@ -1504,7 +1584,10 @@ async def _plan_one(
             entry["srt"] = str(dest.with_suffix(".srt"))
         pdf = src.suffix.lower() in PDF_EXTENSIONS
         entry["kind"] = "pdf" if pdf else "video" if src.suffix.lower() in VIDEO_EXTENSIONS else "audio"
-        cached = not force and await asyncio.to_thread(_completed_output, dest, src, digest, opts)
+        known = None if force else await asyncio.to_thread(_cached_output, dest, src, digest, opts, out_dir)
+        cached = bool(known or not force and await asyncio.to_thread(_external_text, src, digest, opts))
+        if known:
+            entry["output"] = str(known)
         entry["action"] = "skip" if cached else "extract" if pdf else "transcribe"
         entry.update(duration_seconds=None, chunks=0, estimated_audio_seconds=0.0)
         if pdf or cached:
@@ -2088,7 +2171,7 @@ def _self_check(root: Path) -> None:
         assert dest.read_text() == before
     digest = hashlib.sha256(src.read_bytes()).hexdigest()
     assert _completed_output(dest, src, digest, options)
-    assert not _completed_output(dest, src, digest, TranscribeOptions(language="ro"))
+    assert not _completed_output(dest, src, "0" * 64, options)
     full = dest.read_text()
     dest.write_text(full.partition("\n---\n")[0] + "\n---\n\n")
     assert not _completed_output(dest, src, digest, options)  # stale empty entry is retried

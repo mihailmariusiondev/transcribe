@@ -34,8 +34,13 @@ or protected pages produce an incomplete Markdown file with the affected
 pages identified.
 
 `--out` accepts a directory or a Markdown filename for a single source.
-Default filenames use the source name and a hash. Finished matching
-outputs are skipped. `--force` (also `--no-cache`) preserves the old version with a `.prevN`
+Default filenames use the source name and a hash. A recording is transcribed
+once: a finished text of the same bytes is returned without a provider call,
+whatever its path, `--lang` or `--context` (it is looked up as
+`<name>__<hash12>.md` in the output and data directories; `--model`, `--timestamps`
+and `--vad` still need a text made that way). A file named with `--out FILE.md`
+also gets its entry in the data directory. A second run on the same bytes waits
+up to 30 minutes for the first one's lock and then returns its text. `--force` (also `--no-cache`) preserves the old version with a `.prevN`
 suffix. `--language` is accepted for `--lang`; a usage error under `--json` names the bad option and `error.next_step` carries the corrected command. The metadata header records the source digest, engine and completion
 status. Treat that header as local data if it contains private paths or hints.
 
@@ -103,7 +108,15 @@ resolved paths.
 - `TRANSCRIBE_LANG` sets a language hint for runs without `--lang`; it
   takes the same comma list (`es,ro`) and tells Gemini the speakers mix them.
 
-Output and locks use the XDG data and cache directories. The spend ledger
+- `TRANSCRIBE_TEXT_DIRS` lists directories (`:` separated, `~` and `*` allowed)
+  where a recorder keeps its own texts: each holds `audio/<name>.<ext>` and
+  `texto/<name>.txt`, for example `/path/to/recorder/*`. A recording whose bytes
+  equal such an audio takes that text and copies it into the data directory
+  (no provider call; not used with `--model`, `--timestamps` or `--vad`).
+
+Output and locks use the XDG data and cache directories. One lock file per
+recording stays in the cache `locks` directory; the next run deletes idle ones
+older than a day. The spend ledger
 and cooldowns use the XDG state directory. Review the JSON billing status
 before retrying an upload with an unverified outcome.
 

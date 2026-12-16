@@ -6,3 +6,5 @@ TRANSCRIBE_GEMINI_KEYS=GEMINI_API_KEY
 TRANSCRIBE_CF_MONTHLY_CAP_USD=0
 # Set the path to your own local engine and preserve the placeholders.
 # TRANSCRIBE_LOCAL_CMD=python /path/to/engine.py {input} {output} {language}
+# Texts of a recorder kept outside the cache: roots with audio/<name>.<ext> and texto/<name>.txt, ':' separated.
+# TRANSCRIBE_TEXT_DIRS=/path/to/recorder/*

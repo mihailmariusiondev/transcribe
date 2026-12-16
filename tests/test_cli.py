@@ -4,9 +4,12 @@ import fcntl
 import hashlib
 import importlib
 import json
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -1208,9 +1211,31 @@ def test_a_wordless_answer_and_a_silent_audio_stay_empty_and_ask_no_whisper(seco
     assert second.cf_calls == [] and len(second.gem_calls) == 1  # Gemini answered "[00:00]" once; the silent file was never sent
 
 
-def test_a_file_whose_lock_another_process_holds_fails_with_no_output_even_with_allow_empty(gem, capsys):
-    ident = gem.mod.output_id(gem.tone, hashlib.sha256(gem.tone.read_bytes()).hexdigest())
-    lock = gem.mod.CACHE_DIR / "locks" / f"{ident}.lock"
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def hold_lock(gem, digest, release=None):
+    """Hold the per-bytes lock on a second open file description, as another process would; ``release`` runs after 0.3 s, still holding it."""
+    lock = gem.mod.CACHE_DIR / "locks" / f"{digest}.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    held = open(lock, "w")
+    fcntl.flock(held, fcntl.LOCK_EX)
+
+    def finish():
+        time.sleep(0.3)
+        if release:
+            release()
+        held.close()
+
+    thread = threading.Thread(target=finish)
+    thread.start()
+    return thread
+
+
+def test_a_file_whose_lock_another_process_keeps_fails_after_the_bounded_wait_with_no_output(gem, capsys, monkeypatch):
+    monkeypatch.setattr(gem.mod, "_LOCK_WAIT_SECONDS", 0.2)
+    lock = gem.mod.CACHE_DIR / "locks" / f"{sha(gem.tone)}.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
     with open(lock, "w") as held:
         fcntl.flock(held, fcntl.LOCK_EX)  # a second open file description, as another process's lock would be
@@ -1218,6 +1243,81 @@ def test_a_file_whose_lock_another_process_holds_fails_with_no_output_even_with_
         assert capsys.readouterr().out == "" and gem.gem_calls == []
         assert gem(str(gem.tone), "--json", "--out", str(gem.home / "o")) == 1
         assert envelope(capsys)["error"]["retryable"] is True
+
+
+def test_a_second_run_waits_for_the_first_and_returns_its_text_with_no_provider_call(gem, capsys):
+    digest = sha(gem.tone)
+
+    def first_process_writes():
+        meta = gem.mod.LedgerMeta(gem.tone, digest, "x__" + digest[:12], "gemini", "m", "audio/wav")
+        gem.mod.write_ledger_md_verified(gem.mod.DATA_DIR / f"x__{digest[:12]}.md", meta, "texto del primero")
+
+    thread = hold_lock(gem, digest, first_process_writes)
+    assert gem(str(gem.tone), "--text") == 0
+    thread.join()
+    assert capsys.readouterr().out == "texto del primero\n" and gem.gem_calls == []
+
+
+def test_the_same_bytes_in_one_run_make_one_provider_call(gem, capsys):
+    twin = gem.home / "twin.wav"
+    shutil.copy(gem.tone, twin)
+    assert gem(str(gem.tone), str(twin), "--jobs", "2", "--json") == 0
+    files = envelope(capsys)["data"]
+    assert len(gem.gem_calls) == 1 and files["counts"] == {"ok": 1, "skipped": 1, "error": 0}
+
+
+def test_the_same_bytes_from_another_path_or_language_are_not_transcribed_again(gem, capsys):
+    twin = gem.home / "elsewhere" / "other-name.wav"
+    twin.parent.mkdir()
+    shutil.copy(gem.tone, twin)
+    assert gem(str(gem.tone), "--json") == 0
+    first = envelope(capsys)["data"]["files"][0]["output"]
+    assert gem(str(twin), "--json", "-l", "es,en", "-c", "Ana") == 0
+    second = envelope(capsys)["data"]["files"][0]
+    assert len(gem.gem_calls) == 1 and second["status"] == "skipped" and second["output"] == first
+
+
+def test_a_text_of_a_configured_recorder_directory_counts_as_the_transcript(gem, capsys, monkeypatch):
+    device = gem.home / "recorder" / "phone-1"
+    (device / "audio").mkdir(parents=True)
+    (device / "texto").mkdir()
+    shutil.copy(gem.tone, device / "audio" / "call-1.wav")
+    (device / "texto" / "call-1.txt").write_text("[00:00] hola desde la grabadora\n")
+    unpaired = gem.home / "call-2.wav"  # same size, other bytes: not a match for tone.wav
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=880:d=2", str(unpaired)], check=True)
+    shutil.copy(unpaired, device / "audio" / "call-2.wav")
+    (device / "texto" / "call-2.txt").write_text("otra llamada\n")
+    monkeypatch.setenv("TRANSCRIBE_TEXT_DIRS", f"/nonexistent:{gem.home}/recorder/*")
+    assert gem(str(gem.tone), "--text") == 0
+    assert capsys.readouterr().out == "[00:00] hola desde la grabadora\n" and gem.gem_calls == []
+    shutil.rmtree(gem.home / "recorder")  # now it is in the cache, whatever happens to the recorder's files
+    assert gem(str(gem.tone), "--text") == 0
+    assert capsys.readouterr().out == "[00:00] hola desde la grabadora\n" and gem.gem_calls == []
+    monkeypatch.delenv("TRANSCRIBE_TEXT_DIRS")
+    assert gem(str(unpaired), "--text") == 0 and len(gem.gem_calls) == 1  # no configured directory: the provider is asked
+
+
+def test_a_named_output_of_any_provider_lands_in_the_hash_cache(cf, capsys):
+    twin = cf.home / "twin.wav"
+    shutil.copy(cf.tone, twin)
+    assert cf(str(cf.tone), "--out", str(cf.home / "chosen" / "my-name.md")) == 0
+    capsys.readouterr()
+    assert cf(str(twin), "--text") == 0
+    assert capsys.readouterr().out == "hola cf\n" and len(cf.cf_calls) == 1
+
+
+def test_idle_lock_files_of_earlier_days_are_pruned_and_held_or_recent_ones_stay(gem, capsys):
+    locks = gem.mod.CACHE_DIR / "locks"
+    locks.mkdir(parents=True)
+    old, recent, busy = locks / "old.lock", locks / "recent.lock", locks / "busy.lock"
+    for lock in (old, recent, busy):
+        lock.touch()
+    for lock in (old, busy):
+        os.utime(lock, (time.time() - 3 * 86400,) * 2)
+    with open(busy, "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert gem(str(gem.tone), "--json") == 0
+    assert not old.exists() and recent.exists() and busy.exists()
 
 
 def test_a_silent_piece_is_never_sent_but_a_quiet_one_with_sound_is(gem, capsys):
