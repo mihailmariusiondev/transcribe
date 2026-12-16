@@ -982,8 +982,28 @@ def test_gemini_model_that_keeps_failing_restarts_the_whole_audio_on_the_next_mo
     assert gem(str(gem.long), "--json") == 0
     text = body(envelope(capsys))
     assert text.rstrip().endswith("small uno\nsmall dos") and "BIG" not in text and "- **Model**: small\n" in text
-    attempts = gem.mod._GEMINI_ATTEMPTS
-    assert gem.gem_models == ["big"] + ["big"] * attempts + ["small", "small"]  # piece 1 on big, piece 2 retried on big, then the whole audio again on small
+    assert gem.gem_models == ["big", "big", "small", "small"]  # piece 1 on big, piece 2 busy on big, then the whole audio again on small at once
+
+
+def test_overloaded_models_hand_over_at_once_so_a_short_note_reaches_the_one_that_answers(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
+    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,mid:5,small:15")
+    clock = {"now": 0.0}
+
+    async def tick(seconds):
+        clock["now"] += seconds
+
+    def generate(key, request, size):  # 16/12/2026: the two first models hung, the third answered
+        if gem.gem_state["model"] != "small":
+            clock["now"] += gem.gem_timeouts[-1]
+            raise TimeoutError("timed out")
+        return gemini_reply("[00:00] hola")
+
+    monkeypatch.setattr(gem.mod.asyncio, "sleep", tick)
+    monkeypatch.setattr(gem.mod, "_retry_clock", lambda: clock["now"])
+    gem.gem_state["generate"] = generate
+    assert gem(str(gem.tone), "--json") == 0
+    assert "- **Model**: small\n" in body(envelope(capsys)) and gem.gem_models == ["big", "mid", "small"] and clock["now"] <= 200
 
 
 def test_gemini_every_model_failing_names_each_and_exits_with_the_last_kind(gem, capsys, monkeypatch):
@@ -1054,8 +1074,8 @@ def test_a_short_note_whose_tries_all_hang_ends_well_inside_the_bots_900_s(gem, 
     gem.gem_state["generate"] = hang
     assert gem(str(note), "--json") == 4
     capsys.readouterr()
-    assert gem.gem_timeouts[0] == 120 and clock["now"] <= 500 and len(gem.gem_calls) < gem.mod._GEMINI_ATTEMPTS  # stopped by the time budget, not by the 6 tries
-    assert len(set(gem.gem_models)) == 1  # no model after the first had time left
+    assert gem.gem_timeouts[0] == 120 and clock["now"] <= 500  # stopped by the time budget
+    assert gem.gem_models[:3] == ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]  # each hung model hands over at once
 
 
 def test_an_answer_that_stops_early_with_sound_after_it_is_a_model_failure_but_a_silent_tail_is_not(gem, capsys):
