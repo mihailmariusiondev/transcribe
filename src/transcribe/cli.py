@@ -1436,14 +1436,29 @@ async def _lock_wait(path: Path, timeout: float) -> AsyncIterator[bool]:
     deadline = time.monotonic() + timeout
     while True:
         with exclusive_file_lock(path, blocking=False) as acquired:
+            if acquired and not _still_linked(path):
+                continue  # the holder before us deleted this file on release: lock the new one
             if acquired or time.monotonic() >= deadline:
-                yield acquired
+                try:
+                    yield acquired
+                finally:
+                    if acquired:
+                        path.unlink(missing_ok=True)  # deleted while still held, so a waiter re-checks the inode and nothing piles up
                 return
         await asyncio.sleep(_LOCK_POLL_SECONDS)
 
 
+def _still_linked(path: Path) -> bool:
+    """True when the locked descriptor is still the file at ``path`` (the previous holder unlinks it on release)."""
+    from transcribe.durable import _HELD_LOCKS
+    try:
+        return os.fstat(_HELD_LOCKS[path.absolute()][2]).st_ino == os.stat(path).st_ino
+    except (KeyError, FileNotFoundError):
+        return False
+
+
 def _prune_locks() -> None:
-    """The lock never deletes its file; drop the idle ones from earlier days (a held lock is skipped)."""
+    """A run deletes its lock on release; this only drops files a killed run left behind (a held lock is skipped)."""
     for lock in (CACHE_DIR / "locks").glob("*.lock"):
         with contextlib.suppress(OSError, RuntimeError):
             if time.time() - lock.stat().st_mtime > _LOCK_MAX_AGE:

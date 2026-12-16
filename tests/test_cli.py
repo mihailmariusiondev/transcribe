@@ -1264,6 +1264,7 @@ def test_the_same_bytes_in_one_run_make_one_provider_call(gem, capsys):
     assert gem(str(gem.tone), str(twin), "--jobs", "2", "--json") == 0
     files = envelope(capsys)["data"]
     assert len(gem.gem_calls) == 1 and files["counts"] == {"ok": 1, "skipped": 1, "error": 0}
+    assert list((gem.mod.CACHE_DIR / "locks").glob("*.lock")) == []  # each run deletes its own lock: nothing piles up
 
 
 def test_the_same_bytes_from_another_path_or_language_are_not_transcribed_again(gem, capsys):
