@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-from collections import defaultdict
+from collections import defaultdict, deque
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -269,6 +270,41 @@ def _groq_fields(model: str, language: str | None, prompt: str | None, *, timest
     return fields
 
 
+_RUN: ContextVar[dict[str, Any] | None] = ContextVar("transcribe_run", default=None)  # the debug record being built for the file this task transcribes; None outside a CLI run
+
+
+def _tried(family: str, model: str) -> None:
+    if (run := _RUN.get()) is not None:
+        run["models_tried"].append(model)
+        run.update(family=family, model=model)
+
+
+def _note(**fields: Any) -> None:
+    if (run := _RUN.get()) is not None:
+        run.update(fields)
+
+
+def _attempt_result(error: Exception) -> str:
+    kind, http = getattr(error, "kind", "error"), getattr(error, "http", None)
+    if kind == "rate_limited":
+        return "http_429"
+    if kind == "write_unverified":  # a 5xx, or no status at all: no answer in time, or the answer was lost
+        return f"http_{http}" if http == 503 else "http_5xx" if http else "timeout" if "did not answer" in str(error) else "lost"  # noqa: PLR2004
+    return kind
+
+
+def _attempt(model: str, key: str | None, piece: int | None, started: float, error: Exception | None = None, usage: Any = None) -> None:
+    """One request or provider try into the debug record: its duration, outcome and the token counts Gemini reports (key is the env-var name, never the secret)."""
+    if (run := _RUN.get()) is None:
+        return
+    usage = usage if isinstance(usage, dict) else {}
+    run["attempts"].append({
+        "model": model, "key": key, "piece": piece, "ms": round((time.monotonic() - started) * 1000),
+        "result": "ok" if error is None else _attempt_result(error), "http": 200 if error is None else getattr(error, "http", None),
+        "tokens_in": usage.get("promptTokenCount"), "tokens_out": usage.get("candidatesTokenCount"), "tokens_thinking": usage.get("thoughtsTokenCount"),
+    })
+
+
 def _gemini_http(method: str, url: str, headers: dict[str, str], data: bytes | None = None, timeout: float = 300) -> tuple[int, dict[str, str], dict[str, Any]]:
     """One Gemini request; returns status, lower-cased headers and the JSON body ({} when there is none)."""
     request = urllib.request.Request(url, data=data, headers=headers, method=method)  # noqa: S310 -- fixed https root
@@ -305,14 +341,14 @@ def _gemini_error(status: int, body: dict[str, Any], headers: dict[str, str] | N
     failure = body.get("error") if isinstance(body.get("error"), dict) else {}
     detail = _redact(str(failure.get("message") or "no detail"))
     if status in (401, 403) or "API_KEY_INVALID" in json.dumps(failure):  # an invalid key answers 400
-        return ProviderError(f"Gemini refused the key (HTTP {status}): {detail}", 3, "auth", billed=False)
+        return ProviderError(f"Gemini refused the key (HTTP {status}): {detail}", 3, "auth", billed=False, http=status)
     if status == 429 or failure.get("status") == "RESOURCE_EXHAUSTED":  # noqa: PLR2004
-        return ProviderError(f"Gemini quota exhausted (HTTP {status}): {detail}", 5, "rate_limited", billed=False, wait=_gemini_cool_seconds(body, headers or {}))
+        return ProviderError(f"Gemini quota exhausted (HTTP {status}): {detail}", 5, "rate_limited", billed=False, wait=_gemini_cool_seconds(body, headers or {}), http=status)
     if status >= 500 or status == 408:  # noqa: PLR2004
-        return ProviderError(f"Gemini answered HTTP {status}: {detail}", 4, "write_unverified", billed=None)
+        return ProviderError(f"Gemini answered HTTP {status}: {detail}", 4, "write_unverified", billed=None, http=status)
     if status == 404:  # noqa: PLR2004 -- this model does not exist for this key: skip the pair until the next provider day, the rest of the chain still works
-        return ProviderError(f"Gemini model not available for this key (HTTP 404): {detail}", 4, "rejected", billed=False, wait=_until_pacific_midnight())
-    return ProviderError(f"Gemini rejected the request (HTTP {status}): {detail}", 4, "rejected", billed=False)
+        return ProviderError(f"Gemini model not available for this key (HTTP 404): {detail}", 4, "rejected", billed=False, wait=_until_pacific_midnight(), http=status)
+    return ProviderError(f"Gemini rejected the request (HTTP {status}): {detail}", 4, "rejected", billed=False, http=status)
 
 
 async def _gemini_call(key: str, url: str, data: bytes, timeout: float) -> dict[str, Any]:
@@ -449,7 +485,7 @@ async def _is_silent(path: Path) -> bool:
     return bool(found) and float(found[1]) < _SILENT_PEAK_DB
 
 
-async def _gemini_ask(model: str, rpm: int, url: str, payload: bytes, seconds: float, give_up: float) -> str:
+async def _gemini_ask(model: str, rpm: int, url: str, payload: bytes, seconds: float, give_up: float, piece: int = 0) -> str:
     """One piece of ``seconds`` through ``model`` and no other: the transcript with stamps and tags still in. A 429 cools that key for that model and the next key serves, a refused key is retired for that model,
     a 404 cools the pair until midnight Pacific; a 5xx, a lost answer or no answer in time waits (10 s, doubling) and asks again. Raises when this model cannot finish: every key cooling, an answer that cannot be trusted, a rejected request, too many tries."""
     timeout = min(1800, max(60, 2 * seconds))  # shortcut: a guess from the measurements (100-230 s for 600 s on a saturated big model, 23 s for 32 min on a free one); a short note fails fast so its caller's own limit (900 s for the Telegram bot) holds
@@ -458,9 +494,15 @@ async def _gemini_ask(model: str, rpm: int, url: str, payload: bytes, seconds: f
         if _retry_clock() >= give_up:
             raise ProviderError("Gemini time budget used up; nothing more sent", 4, "unavailable", billed=False)
         name, _ = await _gemini_slot({model: rpm})
+        started, usage = time.monotonic(), None
         try:
-            return _gemini_text(await _gemini_call(os.environ[name].strip(), url, payload, timeout), seconds)
+            body = await _gemini_call(os.environ[name].strip(), url, payload, timeout)
+            usage = body.get("usageMetadata")
+            text = _gemini_text(body, seconds)
+            _attempt(model, name, piece, started, usage=usage)
+            return text
         except ProviderError as exc:
+            _attempt(model, name, piece, started, exc, usage)
             tries += 1
             if exc.kind == "rate_limited":
                 log.warning("Gemini key %s, %s: quota, cooled %d s; trying the next key", name, model, groq_keys.cool(name, exc.wait or 60, "rate_limited", "gemini", model))
@@ -510,7 +552,7 @@ async def _gemini_model_run(source: Path, model: str, rpm: int, codec: tuple[str
             "contents": [{"parts": [{"inline_data": {"mime_type": codec[1], "data": base64.b64encode(audio).decode()}}, {"text": _gemini_prompt(options, before, speakers)}]}],
             "generationConfig": {"temperature": 0, "maxOutputTokens": 65536},
         }).encode()
-        text = await _gemini_ask(model, rpm, url, payload, end - start, give_up)
+        text = await _gemini_ask(model, rpm, url, payload, end - start, give_up, len(parts))
         await _gemini_covers(source, codec[0], start, end, text)
         plain = _gemini_output(text, end - start, timestamps=False)
         before, speakers = "\n".join(plain.splitlines()[-_GEMINI_CONTEXT_LINES:]), list(dict.fromkeys([*speakers, *_SPEAKER.findall(plain)]))[:8]
@@ -530,6 +572,8 @@ async def _gemini_covers(source: Path, suffix: str, start: float, end: float, te
     finally:
         await asyncio.to_thread(tail.unlink, missing_ok=True)
     if not silent:
+        if (run := _RUN.get()) is not None and run["attempts"]:
+            run["attempts"][-1]["result"] = "incomplete"  # the request itself was answered; the answer was not enough
         raise ProviderError(f"Gemini answer discarded: stops at {last} s of {end - start:.0f} s with sound after it", 4, "incomplete", billed=True)
 
 
@@ -541,12 +585,15 @@ async def _gemini_run(source: Path, get_flac: Callable[[], Awaitable[Path]], opt
         codec = await _gemini_codec(source)
     except ProviderError:  # a codec Gemini does not take: the lossless FLAC the other engines use
         source, codec = await get_flac(), (".flac", "audio/flac")
-    windows = gemini_windows(await get_duration(source))
+    seconds = await get_duration(source)
+    _note(audio_s=round(seconds, 2))
+    windows = gemini_windows(seconds)
     give_up = _retry_clock() + 240 + 2 * windows[-1][1]  # one budget for the whole recording, all models together: a short note must end inside its caller's limit
     failures: list[str] = []
     for model, rpm in gemini_models(options.model).items():
         if failures and _retry_clock() >= give_up:
             break  # no time left to restart the whole audio on another model
+        _tried(PROVIDER_GEMINI, model)
         try:
             return await _gemini_model_run(source, model, rpm, codec, windows, options, give_up), PROVIDER_GEMINI, model
         except ProviderError as exc:
@@ -734,9 +781,9 @@ def srt(tsv: str) -> str:
 class ProviderError(RuntimeError):
     """A Groq answer mapped onto the exit table; billed=None means the upload may have been charged."""
 
-    def __init__(self, message: str, exit_code: int, kind: str, billed: bool | None, wait: int = 0) -> None:
+    def __init__(self, message: str, exit_code: int, kind: str, billed: bool | None, wait: int = 0, http: int | None = None) -> None:
         super().__init__(message)
-        self.exit_code, self.kind, self.billed, self.wait = exit_code, kind, billed, wait  # wait: cool-down of a 429's key, seconds
+        self.exit_code, self.kind, self.billed, self.wait, self.http = exit_code, kind, billed, wait, http  # wait: cool-down of a 429's key, seconds; http: the status that caused it
 
 
 def _checked_response(command: str, value: Any, *, billed: bool) -> dict[str, Any]:
@@ -1034,6 +1081,7 @@ async def _plan_windows(flac: Path, provider: str, duration: float) -> list[tupl
 async def _transcribe_with(flac: Path, name: str, options: TranscribeOptions) -> str:
     """The whole file through one provider, chunked to that provider's upload limit."""
     seconds = await get_duration(flac)
+    _note(audio_s=round(seconds, 2))
     windows = await _plan_windows(flac, options.provider, seconds)
     if options.provider == PROVIDER_CF:
         cap, free = _cf_budget()
@@ -1055,11 +1103,17 @@ async def _run_chain(
     failures: list[str] = []
     for name in providers:
         step = replace(options, provider=name)
+        started = time.monotonic()
         try:
             if name == PROVIDER_GEMINI:
                 return await _gemini_run(source, get_flac, step)
-            return await _transcribe_with(await get_flac(), source.name, step), name, _model_of(step)
+            _tried(name, _model_of(step))
+            text = await _transcribe_with(await get_flac(), source.name, step)
+            _attempt(_model_of(step), None, None, started)
+            return text, name, _model_of(step)
         except _TRANSCRIBE_ERRORS as exc:
+            if name != PROVIDER_GEMINI:
+                _attempt(_model_of(step), None, None, started, exc)  # Gemini records each of its requests itself
             failures.append(f"{name}: {exc}")
             if name == providers[-1]:
                 exc.args = (" | ".join(failures),)  # one message names every provider that failed
@@ -1105,6 +1159,8 @@ class LedgerMeta:
     complete: bool = True
     timestamps: bool = False
     vad: bool = False
+    duration_s: float | None = None  # debug lines of the header, absent from texts written before them and from external ones
+    attempts: int | None = None
 
 
 def render_ledger_md(meta: LedgerMeta, text: str) -> str:
@@ -1137,6 +1193,10 @@ def render_ledger_md(meta: LedgerMeta, text: str) -> str:
         f"- **Model**: {'local text extraction' if meta.provider == PROVIDER_PDF else meta.model}",
         f"- **Status**: {'complete' if meta.complete else 'incomplete; retry required'}",
     ]
+    if meta.duration_s is not None:
+        lines.append(f"- **Duration**: {meta.duration_s:.1f} s")
+    if meta.attempts is not None:
+        lines.append(f"- **Attempts**: {meta.attempts}")
     if meta.language is not None:
         lines.append(f"- **Language**: {meta.language}")
     if meta.context is not None:
@@ -1467,70 +1527,120 @@ def _prune_locks() -> None:
                         lock.unlink()
 
 
+def _cache_hit(run: dict[str, Any], src: Path, known: Path) -> _Result:
+    """The debug facts of a finished text taken from the cache: where it came from, who wrote it, how long it is."""
+    with contextlib.suppress(OSError, ValueError):
+        text = known.read_text(encoding="utf-8")
+        provider, header = re.search(r"^- \*\*Provider\*\*: (\S+)", text, re.MULTILINE), re.search(r"^<!-- (?:[a-z]+-)?transcription: (\{[^\n]+\}) -->$", text, re.MULTILINE)
+        run.update(family=PROVIDER_LOCAL if provider and provider[1] == PROVIDER_PDF else provider and provider[1], model=header and json.loads(header[1]).get("model"),
+                   chars=len(text.partition("\n---\n")[2].strip()))
+    run.update(outcome="cached", cache_hit_from=str(known))
+    return _Result(src, _SKIPPED, str(known))
+
+
+def _record_run(src: Path, opts: TranscribeOptions, run: dict[str, Any], result: _Result, total_ms: int) -> None:
+    """Append the debug record of this file to ``runs.jsonl`` in the state directory; never a secret, a transcript or audio. A write failure never fails the transcription."""
+    from importlib.metadata import version  # noqa: PLC0415
+
+    model, attempts = run.get("model"), run["attempts"]
+    record = {
+        "ts": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), "tool": "transcribe", "version": version("transcribe"), "audio": src.name,
+        "sha256": run.get("sha256"), "audio_s": run.get("audio_s"), "bytes": run.get("bytes"), "lang_hint": opts.language,
+        "family": run.get("family"), "model": model, "outcome": run.get("outcome") or {_OK: "ok", _SKIPPED: "cached"}.get(result.status, "error"),
+        "error": {"code": result.kind, "message": _redact(result.detail)[:300]} if result.status == _ERROR else None,
+        "total_ms": total_ms, "chars": run.get("chars"), "pieces": sum(a["result"] == "ok" and a["model"] == model for a in attempts), "attempts": attempts,
+        "models_tried": run["models_tried"], "cache_hit_from": run.get("cache_hit_from"), "caller": os.environ.get("TRANSCRIBE_CALLER") or None,
+    }
+    with contextlib.suppress(OSError):
+        paths.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(paths.STATE_DIR / "runs.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(descriptor, (json.dumps(record) + "\n").encode())  # shortcut: one write(2) on an O_APPEND file stays whole between processes on a local filesystem; no lock
+        finally:
+            os.close(descriptor)
+
+
 async def _transcribe_one(
     src: Path, opts: TranscribeOptions, out_dir: Path, sem: asyncio.Semaphore, *, force: bool
 ) -> _Result:
     async with sem:
-        snapshot: Path | None = None
-        try:
-            snapshot, digest = await _snapshot_source(src)
-            ident = output_id(src, digest)
-            dest = out_dir / (opts.output_name or f"{ident}.md")
-            # One run per byte content: the file lock is reentrant inside a process, so same bytes queue here first.
-            async with _SAME_BYTES[digest]:
+        run: dict[str, Any] = {"attempts": [], "models_tried": [], "t0": time.monotonic()}
+        _RUN.set(run)  # each file runs in its own task, so its own copy of the context
+        result = await _transcribe_file(src, opts, out_dir, run, force=force)
+        await asyncio.to_thread(_record_run, src, opts, run, result, round((time.monotonic() - run["t0"]) * 1000))
+        return result
+
+
+async def _transcribe_file(
+    src: Path, opts: TranscribeOptions, out_dir: Path, run: dict[str, Any], *, force: bool
+) -> _Result:
+    snapshot: Path | None = None
+    try:
+        snapshot, digest = await _snapshot_source(src)
+        run.update(sha256=digest, bytes=snapshot.stat().st_size)
+        ident = output_id(src, digest)
+        dest = out_dir / (opts.output_name or f"{ident}.md")
+        # One run per byte content: the file lock is reentrant inside a process, so same bytes queue here first.
+        async with _SAME_BYTES[digest]:
+            known = None if force else await _known_output(src, digest, ident, dest, opts, out_dir)
+            if known:
+                return _cache_hit(run, src, known)
+            async with _lock_wait(CACHE_DIR / "locks" / f"{digest}.lock", _LOCK_WAIT_SECONDS) as acquired:
+                if not acquired:
+                    return _Result(src, _ERROR, "running in another process: no output, rerun later")  # an empty result here would be stored as a finished transcript
+                # Re-check under the lock: the process that held it may have written the text.
                 known = None if force else await _known_output(src, digest, ident, dest, opts, out_dir)
                 if known:
-                    return _Result(src, _SKIPPED, str(known))
-                async with _lock_wait(CACHE_DIR / "locks" / f"{digest}.lock", _LOCK_WAIT_SECONDS) as acquired:
-                    if not acquired:
-                        return _Result(src, _ERROR, "running in another process: no output, rerun later")  # an empty result here would be stored as a finished transcript
-                    # Re-check under the lock: the process that held it may have written the text.
-                    known = None if force else await _known_output(src, digest, ident, dest, opts, out_dir)
-                    if known:
-                        return _Result(src, _SKIPPED, str(known))
-                    subtitles = None
-                    provider = model = PROVIDER_PDF
-                    pdf = snapshot.suffix.lower() in PDF_EXTENSIONS
-                    if pdf:
-                        text, complete = await asyncio.to_thread(_extract_pdf_text, snapshot, src.name)
-                    else:
-                        text, provider, model = await transcribe_path(snapshot, opts)
-                        complete = True
-                        subtitles = srt(text) if opts.timestamps else None
-                        if opts.timestamps:
-                            text = timed_markdown(text)
-                    if not text.strip():
-                        return _Result(src, _OK, "") if opts.allow_empty else _Result(src, _ERROR, "empty transcription")
-                    meta = LedgerMeta(
-                        src=src,
-                        digest=digest,
-                        output=ident,
-                        provider=provider,
-                        model=model,
-                        mime=media_mime(src),
-                        language=opts.language or "auto",
-                        context=opts.prompt,
-                        complete=complete,
-                        timestamps=opts.timestamps and not pdf,
-                        vad=opts.vad and not pdf,
-                    )
-                    if subtitles is not None:
-                        if dest.with_suffix(".srt").exists():
-                            await asyncio.to_thread(backup_existing, dest.with_suffix(".srt"))
-                        await asyncio.to_thread(atomic_text_write, dest.with_suffix(".srt"), subtitles)
-                    if not opts.output_name:  # a file the user named sits among files that are not ours
-                        await asyncio.to_thread(_report_related_outputs, out_dir, src, digest, dest)
-                    await asyncio.to_thread(_write_output, dest, meta, text, opts)
-                    return _Result(src, _OK if complete else _ERROR, str(dest))
-        except ProviderError as exc:
-            log.error("transcribe failed: %s: %s", src, exc)  # noqa: TRY400 -- the message is the whole story
-            return _Result(src, _ERROR, str(exc), exc.exit_code, exc.kind, exc.billed)
-        except _TRANSCRIBE_ERRORS as exc:
-            log.exception("transcribe failed: %s", src)
-            return _Result(src, _ERROR, str(exc))
-        finally:
-            if snapshot is not None:
-                _remove_snapshot(snapshot)
+                    return _cache_hit(run, src, known)
+                subtitles = None
+                provider = model = PROVIDER_PDF
+                pdf = snapshot.suffix.lower() in PDF_EXTENSIONS
+                if pdf:
+                    text, complete = await asyncio.to_thread(_extract_pdf_text, snapshot, src.name)
+                    _note(family=PROVIDER_LOCAL, model=PROVIDER_PDF)
+                else:
+                    text, provider, model = await transcribe_path(snapshot, opts)
+                    _note(family=provider, model=model)
+                    complete = True
+                    subtitles = srt(text) if opts.timestamps else None
+                    if opts.timestamps:
+                        text = timed_markdown(text)
+                run["chars"] = len(text.strip())
+                if not text.strip():
+                    run["outcome"] = "empty"
+                    return _Result(src, _OK, "") if opts.allow_empty else _Result(src, _ERROR, "empty transcription")
+                meta = LedgerMeta(
+                    src=src,
+                    digest=digest,
+                    output=ident,
+                    provider=provider,
+                    model=model,
+                    mime=media_mime(src),
+                    language=opts.language or "auto",
+                    context=opts.prompt,
+                    complete=complete,
+                    timestamps=opts.timestamps and not pdf,
+                    vad=opts.vad and not pdf,
+                    duration_s=round(time.monotonic() - run["t0"], 1),
+                    attempts=len(run["attempts"]),
+                )
+                if subtitles is not None:
+                    if dest.with_suffix(".srt").exists():
+                        await asyncio.to_thread(backup_existing, dest.with_suffix(".srt"))
+                    await asyncio.to_thread(atomic_text_write, dest.with_suffix(".srt"), subtitles)
+                if not opts.output_name:  # a file the user named sits among files that are not ours
+                    await asyncio.to_thread(_report_related_outputs, out_dir, src, digest, dest)
+                await asyncio.to_thread(_write_output, dest, meta, text, opts)
+                return _Result(src, _OK if complete else _ERROR, str(dest))
+    except ProviderError as exc:
+        log.error("transcribe failed: %s: %s", src, exc)  # noqa: TRY400 -- the message is the whole story
+        return _Result(src, _ERROR, str(exc), exc.exit_code, exc.kind, exc.billed)
+    except _TRANSCRIBE_ERRORS as exc:
+        log.exception("transcribe failed: %s", src)
+        return _Result(src, _ERROR, str(exc))
+    finally:
+        if snapshot is not None:
+            _remove_snapshot(snapshot)
 
 
 async def _run(
@@ -1783,6 +1893,7 @@ def _doctor() -> dict[str, Any]:
         "[bold]Health check:[/bold] [cyan]transcribe doctor [--live] [--json][/cyan] (offline: ffmpeg, "
         "secret names, paths, cool-down, Cloudflare budget; [cyan]--live[/cyan] adds one free Groq GET /models, no audio)\n\n"
         "[bold]Self-test:[/bold] [cyan]transcribe selftest [--live][/cyan] (safe local checks only)\n\n"
+        "[bold]Run log:[/bold] [cyan]transcribe runs [--last N] [--json][/cyan] (one debug record per file in runs.jsonl of the state directory: model, timings, every attempt; never a secret or a transcript)\n\n"
         "[bold]Examples:[/bold]\n"
         '  [cyan]transcribe audio.ogg -l es -c "Workshop vocabulary"[/cyan]\n'
         '  [cyan]transcribe ./folder -r -l es -c "context"[/cyan]\n'
@@ -2043,6 +2154,8 @@ def main() -> None:
         _doctor_main(args[1:], json_out="--json" in sys.argv)
     if args[:1] == ["selftest"]:
         _selftest_main(args[1:], json_out="--json" in sys.argv)
+    if args[:1] == ["runs"]:
+        _runs_main(args[1:], json_out="--json" in sys.argv)
     try:
         code = app(standalone_mode=False)
     except Exception as exc:
@@ -2100,6 +2213,57 @@ def _doctor_main(rest: list[str], *, json_out: bool) -> None:
     else:
         sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     sys.exit(code)
+
+
+def _runs_main(rest: list[str], *, json_out: bool) -> None:
+    if {"-h", "--help"} & set(rest):
+        sys.stdout.write(
+            "Usage: transcribe runs [--last N] [--json]\n\n"
+            "The debug records of the last N transcriptions (default 10), oldest first: model, duration, every attempt.\n"
+            "  --last N  how many records (--limit is the same)\n"
+            "  --json    one JSON envelope on stdout: data.runs holds the records, data.truncated says older ones exist\n"
+            "The log is $XDG_STATE_HOME/transcribe/runs.jsonl (default ~/.local/state/transcribe); one JSON line per file, never a secret or a transcript.\n"
+        )
+        sys.exit(0)
+    count, words, bad = 10, iter(rest), None
+    for word in words:
+        flag, _, value = word.partition("=")
+        if flag not in ("--last", "--limit"):
+            bad = f"runs takes only --last N and --json, got {word}"
+            break
+        value = value or next(words, "")
+        if not value.isdecimal() or int(value) < 1:
+            bad = f"{flag} needs a positive number, got {value or 'nothing'}"
+            break
+        count = int(value)
+    if bad:
+        if json_out:
+            _emit(_envelope("usage", 2, error=_error("usage", bad, "Run `transcribe runs --help`.")))
+        else:
+            err.print(f"[red]{bad}[/]")
+        sys.exit(2)
+    path, tail, total = paths.STATE_DIR / "runs.jsonl", deque(maxlen=count), 0
+    with contextlib.suppress(OSError), path.open(encoding="utf-8") as stream:  # a missing log is an empty one
+        for line in stream:
+            total += 1
+            tail.append(line)
+    runs = []
+    for line in tail:
+        with contextlib.suppress(ValueError):  # a torn or foreign line is skipped
+            runs.append(json.loads(line))
+    if json_out:
+        _emit(_envelope("ok", 0, {"path": str(path), "runs": runs, "total": total, "truncated": total > count}))
+    else:
+        for r in runs:
+            tries = len(r.get("attempts") or [])
+            sys.stdout.write(
+                f"{r.get('ts')}  {r.get('outcome'):<7} {r.get('family') or '-'}/{r.get('model') or '-'}  {r.get('audio_s') or '-'} s audio  "
+                f"{(r.get('total_ms') or 0) / 1000:.1f} s  {tries} attempt(s)  {r.get('audio')}"
+                + (f"  ERROR {r['error']['code']}: {r['error']['message']}" if r.get("error") else "") + "\n"
+            )
+        if not runs:
+            sys.stdout.write(f"No records yet ({path}).\n")
+    sys.exit(0)
 
 
 def _selftest_main(rest: list[str], *, json_out: bool) -> None:

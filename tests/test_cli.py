@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import httpx2 as httpx  # noqa: F401  openai's transport; imported before sockets are blocked
 import openai
 import pytest
+import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -1412,3 +1413,91 @@ def test_config_example_uses_supported_defaults(tmp_path, monkeypatch):
         "TRANSCRIBE_GEMINI_KEYS": "GEMINI_API_KEY",
         "TRANSCRIBE_CF_MONTHLY_CAP_USD": "0",
     }
+
+
+# --- the per-file debug record in runs.jsonl and `transcribe runs` ---
+
+def run_records(cli):
+    log = cli.home / "state" / "transcribe" / "runs.jsonl"
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def test_run_record_of_a_finished_transcription_and_the_header_lines(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_CALLER", "bot")
+    usage = {"promptTokenCount": 70, "candidatesTokenCount": 9, "thoughtsTokenCount": 3, "totalTokenCount": 82}
+    gem.gem_state["generate"] = (200, {}, {**gemini_reply("[00:00] frase secreta")[2], "usageMetadata": usage})
+    assert gem(str(gem.tone), "-l", "es", "--json") == 0
+    text = body(envelope(capsys))
+    (record,) = run_records(gem)
+    assert record["ts"].endswith("Z") and record["tool"] == "transcribe" and record["version"] and record["audio"] == "tone.wav"
+    assert record["sha256"] == hashlib.sha256(gem.tone.read_bytes()).hexdigest() and record["bytes"] == gem.tone.stat().st_size and 1.9 < record["audio_s"] < 2.1
+    assert (record["lang_hint"], record["family"], record["model"], record["outcome"], record["error"]) == ("es", "gemini", "gemini-3.5-flash-lite", "ok", None)
+    assert record["chars"] == len("frase secreta") and record["pieces"] == 1 and record["models_tried"] == ["gemini-3.5-flash-lite"] and record["caller"] == "bot"
+    assert record["cache_hit_from"] is None and record["total_ms"] >= 0
+    (attempt,) = record["attempts"]
+    assert attempt.pop("ms") >= 0
+    assert attempt == {"model": "gemini-3.5-flash-lite", "key": "GEMINI_API_KEY", "piece": 0, "result": "ok", "http": 200, "tokens_in": 70, "tokens_out": 9, "tokens_thinking": 3}
+    assert re.search(r"- \*\*Duration\*\*: \d+\.\d s", text) and "- **Attempts**: 1" in text and "- **Model**: gemini-3.5-flash-lite" in text
+    raw = (gem.home / "state" / "transcribe" / "runs.jsonl").read_text()
+    assert KEY1 not in raw and KEY2 not in raw and "secreta" not in raw  # no key value, no transcript
+
+
+def test_run_record_of_a_cache_hit_names_where_it_came_from(gem, capsys):
+    assert gem(str(gem.tone), "--json") == 0
+    out = envelope(capsys)["data"]["files"][0]["output"]
+    assert gem(str(gem.tone), "--json") == 0
+    capsys.readouterr()
+    first, second = run_records(gem)
+    assert first["outcome"] == "ok" and second["outcome"] == "cached" and second["cache_hit_from"] == out
+    assert (second["family"], second["model"], second["attempts"], second["models_tried"], second["sha256"]) == ("gemini", "gemini-3.5-flash-lite", [], [], first["sha256"])
+    assert second["chars"] == first["chars"] and second["error"] is None
+
+
+def test_run_record_of_a_failure_lists_every_attempt_without_the_key(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
+    gem.gem_state["generate"] = busy(503)  # the error text echoes KEY1
+    assert gem(str(gem.tone), "--json") == 4
+    capsys.readouterr()
+    (record,) = run_records(gem)
+    assert (record["outcome"], record["error"]["code"], record["chars"], record["pieces"]) == ("error", "write_unverified", None, 0)
+    assert "HTTP 503" in record["error"]["message"] and KEY1 not in record["error"]["message"]
+    assert [(a["result"], a["http"], a["piece"]) for a in record["attempts"]] == [("http_503", 503, 0)] * gem.mod._GEMINI_ATTEMPTS
+    assert {a["key"] for a in record["attempts"]} == {"GEMINI_API_KEY", "GEMINI_API_KEY_2"}  # env-var names, rotated
+    assert KEY1 not in (gem.home / "state" / "transcribe" / "runs.jsonl").read_text()
+
+
+def test_run_record_attempt_results_429_timeout_then_ok_and_the_model_that_restarted(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
+    limited = (429, {}, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "q", "details": [{"retryDelay": "30s"}]}})
+    answers = iter([limited, "timeout", busy(503), "bad", gemini_reply()])  # big: 429 (key 1 cools), timeout, 503, an untrustworthy answer ends big; small answers
+
+    def generate(key, request, size):
+        answer = next(answers)
+        if answer == "timeout":
+            raise TimeoutError("timed out")
+        return gemini_reply("[00:00]", "SAFETY") if answer == "bad" else answer
+
+    gem.gem_state["generate"] = generate
+    assert gem(str(gem.tone), "--json") == 0
+    capsys.readouterr()
+    (record,) = run_records(gem)
+    assert [(a["model"], a["key"], a["result"], a["http"]) for a in record["attempts"]] == [
+        ("big", "GEMINI_API_KEY", "http_429", 429), ("big", "GEMINI_API_KEY_2", "timeout", None), ("big", "GEMINI_API_KEY_2", "http_503", 503),
+        ("big", "GEMINI_API_KEY_2", "incomplete", None), ("small", "GEMINI_API_KEY", "ok", 200)]
+    assert record["models_tried"] == ["big", "small"] and record["model"] == "small" and record["pieces"] == 1
+
+
+def test_runs_command_prints_the_last_records_as_table_or_envelope(gem, capsys):
+    assert gem("runs", "--json") == 0 and envelope(capsys)["data"]["runs"] == []  # no log yet
+    assert gem(str(gem.tone), "--json") == 0 and gem(str(gem.tone), "--json") == 0
+    capsys.readouterr()
+    assert gem("runs", "--last", "1", "--json") == 0
+    data = envelope(capsys)["data"]
+    assert [r["outcome"] for r in data["runs"]] == ["cached"] and data["total"] == 2 and data["truncated"] is True and data["path"].endswith("transcribe/runs.jsonl")
+    assert gem("runs", "--limit=5") == 0
+    table = capsys.readouterr().out
+    assert "gemini/gemini-3.5-flash-lite" in table and "cached" in table and "tone.wav" in table
+    assert gem("runs", "--lasst", "2", "--json") == 2
+    error = envelope(capsys)["error"]
+    assert error["code"] == "usage" and "--lasst" in error["message"] and "runs --help" in error["next_step"]
+    assert gem("runs", "--help") == 0 and "--last N" in capsys.readouterr().out

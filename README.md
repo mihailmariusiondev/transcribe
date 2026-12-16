@@ -120,6 +120,25 @@ older than a day. The spend ledger
 and cooldowns use the XDG state directory. Review the JSON billing status
 before retrying an upload with an unverified outcome.
 
+## Debug record
+
+Every transcribed file (finished, cache hit or failed) appends one JSON line to
+`$XDG_STATE_HOME/transcribe/runs.jsonl` (default `~/.local/state/transcribe/`).
+It holds the file name, SHA-256, duration and size, the model family and model
+that wrote the text, the outcome, the total time and every request tried
+(`models_tried`, `attempts`: model, key name, piece, ms, result such as `ok`,
+`http_429`, `http_503`, `timeout`, `lost`, `rejected`, HTTP status, Gemini token
+counts). Never a key value, a transcript or audio. `TRANSCRIBE_CALLER` names
+the calling program in `caller`. The `.md` header also shows `Duration` and
+`Attempts`. Read the log with `transcribe runs [--last N] [--json]`.
+
+```json
+{"ts":"2026-01-01T12:00:00Z","tool":"transcribe","version":"0.2.0","audio":"note.ogg","sha256":"<64 hex>","audio_s":41.2,"bytes":98304,"lang_hint":"es","family":"gemini","model":"model-a","outcome":"ok","error":null,"total_ms":9300,"chars":512,"pieces":1,"attempts":[{"model":"model-a","key":"GEMINI_API_KEY","piece":0,"ms":9100,"result":"ok","http":200,"tokens_in":1500,"tokens_out":210,"tokens_thinking":0}],"models_tried":["model-a"],"cache_hit_from":null,"caller":null}
+```
+
+`outcome` is `ok`, `cached`, `error` or `empty`; `error` is `{code, message}` or
+null; `audio_s` is null for a cache hit or a PDF.
+
 ## Diagnostics
 
 `transcribe doctor --json` is offline. With Groq selected,
@@ -149,34 +168,35 @@ PDF extraction.
 │ *    paths      <path>  Audio/video/PDF files or folders [required]                              │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
-│ --lang         -l      <str>               Optional: one code (es) also lets Whisper follow      │
-│                                            Gemini unless it is ro; a comma list (es,ro) tells    │
-│                                            Gemini the speakers mix them. Default: none (Gemini   │
-│                                            is told es/ro/en or a mix)                            │
-│ --context      -c      <str>               Names/jargon to bias spelling (≤224 tok)              │
-│ --provider             <str>               Comma list overriding TRANSCRIBE_PROVIDERS (default   │
-│                                            gemini): gemini, cloudflare, groq, local              │
-│ --model                <str>               Model id of the one provider named by --provider      │
-│ --out          -o      <path>              Output dir, or FILE.md for one source. Defaults to    │
-│                                            the XDG data directory.                               │
-│ --jobs                 <int range> [x>=1]  Concurrent files (>= 1) [default: 1]                  │
-│ --vad                                      Enable Cloudflare voice activity filtering            │
-│ --recursive    -r                          Recurse into folders                                  │
-│ --force                                    Re-process even if .md exists (previous kept as       │
-│                                            .prevN, never deleted)                                │
-│ --dry-run                                  List files, provider, durations, chunks, estimated    │
-│                                            audio seconds and cost; no API call, no output        │
-│                                            written                                               │
-│ --json                                     Print one JSON envelope on stdout (progress goes to   │
-│                                            stderr)                                               │
-│ --text                                     One source: print only the transcript on stdout       │
-│                                            (progress and errors go to stderr); the .md is still  │
-│                                            written                                               │
-│ --timestamps                               Audio/video: timestamps (hh:mm:ss per segment) in the │
-│                                            .md plus a .srt subtitle file next to it              │
-│ --allow-empty                              A recording without speech is not an error: exit 0,   │
-│                                            nothing written, empty stdout under --text            │
-│ --help         -h                          Show this message and exit.                           │
+│ --lang,--language   -l      <str>               Optional: one code (es) also lets Whisper follow │
+│                                                 Gemini unless it is ro; a comma list (es,ro)     │
+│                                                 tells Gemini the speakers mix them. Default:     │
+│                                                 none (Gemini is told es/ro/en or a mix)          │
+│ --context           -c      <str>               Names/jargon to bias spelling (≤224 tok)         │
+│ --provider                  <str>               Comma list overriding TRANSCRIBE_PROVIDERS       │
+│                                                 (default gemini): gemini, cloudflare, groq,      │
+│                                                 local                                            │
+│ --model                     <str>               Model id of the one provider named by --provider │
+│ --out               -o      <path>              Output dir, or FILE.md for one source. Defaults  │
+│                                                 to the XDG data directory.                       │
+│ --jobs                      <int range> [x>=1]  Concurrent files (>= 1) [default: 1]             │
+│ --vad                                           Enable Cloudflare voice activity filtering       │
+│ --recursive         -r                          Recurse into folders                             │
+│ --force,--no-cache                              Re-process even if .md exists (previous kept as  │
+│                                                 .prevN, never deleted)                           │
+│ --dry-run                                       List files, provider, durations, chunks,         │
+│                                                 estimated audio seconds and cost; no API call,   │
+│                                                 no output written                                │
+│ --json                                          Print one JSON envelope on stdout (progress goes │
+│                                                 to stderr)                                       │
+│ --text                                          One source: print only the transcript on stdout  │
+│                                                 (progress and errors go to stderr); the .md is   │
+│                                                 still written                                    │
+│ --timestamps                                    Audio/video: timestamps (hh:mm:ss per segment)   │
+│                                                 in the .md plus a .srt subtitle file next to it  │
+│ --allow-empty                                   A recording without speech is not an error: exit │
+│                                                 0, nothing written, empty stdout under --text    │
+│ --help              -h                          Show this message and exit.                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 
  Output: $XDG_DATA_HOME/transcribe/{stem}__{sha256-12}.md (deterministic per source)
@@ -199,6 +219,9 @@ PDF extraction.
  cool-down, Cloudflare budget; --live adds one free Groq GET /models, no audio)
 
  Self-test: transcribe selftest [--live] (safe local checks only)
+
+ Run log: transcribe runs [--last N] [--json] (one debug record per file in runs.jsonl of the state
+ directory: model, timings, every attempt; never a secret or a transcript)
 
  Examples:
    transcribe audio.ogg -l es -c "Workshop vocabulary"
@@ -223,6 +246,17 @@ Usage: transcribe selftest [--live] [--json]
 
 Run built-in offline checks. --live exercises real local PDF and preview commands.
   --json  one JSON envelope on stdout
+```
+
+**`transcribe runs`**
+
+```text
+Usage: transcribe runs [--last N] [--json]
+
+The debug records of the last N transcriptions (default 10), oldest first: model, duration, every attempt.
+  --last N  how many records (--limit is the same)
+  --json    one JSON envelope on stdout: data.runs holds the records, data.truncated says older ones exist
+The log is $XDG_STATE_HOME/transcribe/runs.jsonl (default ~/.local/state/transcribe); one JSON line per file, never a secret or a transcript.
 ```
 
 <!-- cli-help:end -->

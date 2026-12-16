@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Debug record: one JSON line per transcribed file (finished, cache hit, error) in `$XDG_STATE_HOME/transcribe/runs.jsonl` with the model family and model, timings, the SHA-256 and every request tried (key name, piece, ms, result, HTTP status, Gemini token counts); `transcribe runs [--last N] [--json]` reads it; the `.md` header gains `Duration` and `Attempts`; `TRANSCRIBE_CALLER` fills `caller`. Model order and fallback are unchanged.
 - A recording is transcribed once: a finished text of the same bytes is a cache hit whatever the source path, `--lang` or `--context` (it is found by the hash in the file name in the output and data directories). Any provider's output lands in that cache; `--out FILE.md` also writes the hash-named entry in the data directory. `--model`, `--timestamps` and `--vad` still need a text made that way.
 - `TRANSCRIBE_TEXT_DIRS`: roots of a recorder (`audio/<name>.<ext>` paired with `texto/<name>.txt`); a recording with the same bytes as such an audio takes that text, which is copied into the cache.
 - A second run on bytes another run is transcribing waits (up to 30 min) and returns its text instead of failing; the lock is per content, not per path, and `--jobs` runs of the same bytes make one call. The wait gives up with exit 1 as before. Idle lock files older than a day are deleted at the start of a run.

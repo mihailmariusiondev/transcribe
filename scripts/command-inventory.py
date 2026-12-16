@@ -22,7 +22,7 @@ def help_for(*command):
 
 def inventory():
     sections = []
-    for command in ((), ("doctor",), ("selftest",)):
+    for command in ((), ("doctor",), ("selftest",), ("runs",)):
         label = " ".join(("transcribe", *command))
         sections.append(f"**`{label}`**\n\n```text\n{help_for(*command)}\n```")
     return "\n\n".join(sections)

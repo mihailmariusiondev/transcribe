@@ -14,6 +14,7 @@ for tool paths and provider setup. Install from the checkout with
 - Private recording name or silence is normal: `transcribe "$MEDIA" --text --allow-empty --out "$TMPDIR_PRIVATE"`
   (empty stdout, exit 0 for no speech; delete that directory afterwards).
 - Digital PDF: `transcribe "$PDF" --out "$MARKDOWN" --json`.
+- Debugging a run (model used, time, every attempt): `transcribe runs --last 5 --json`; the same record is a line of `runs.jsonl` in the state directory.
 - Local smoke: `transcribe selftest --live` exercises preview and PDF
   extraction without a provider upload.
 
