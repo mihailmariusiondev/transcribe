@@ -6,8 +6,8 @@ description: "Use to turn any audio, voice note, video or digital PDF into a Mar
 # transcribe
 
 Run `transcribe --help` for current options and `transcribe doctor --json`
-for tool paths and provider setup. Install from the checkout with
-`uv tool install .` if needed.
+for tool paths and provider setup. Use the installed `transcribe` command
+(a mise pin of this repo, never run from a checkout).
 
 - Media preview: `transcribe "$MEDIA" --dry-run --json`.
 - Transcript on stdout: `transcribe "$MEDIA" --text`.
