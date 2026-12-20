@@ -1,0 +1,24 @@
+name: ci
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"   # weekly: only audit and smoke run
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  secrets:
+    uses: mihailmariusiondev/ci-workflows/.github/workflows/secrets.yml@v1
+  python:
+    uses: mihailmariusiondev/ci-workflows/.github/workflows/python-cli.yml@v1
+    with:
+      command: transcribe
+      apt: ffmpeg
+      min_python: "3.12"
+      prod_python: "3.12.14"
+      smoke: |
+        transcribe --help >/dev/null
+        transcribe selftest >/dev/null

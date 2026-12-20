@@ -1,0 +1,12 @@
+# Providers are tried in order; the default chain is gemini alone (one model per audio). PDFs always use local extraction.
+# TRANSCRIBE_PROVIDERS=gemini,groq
+# Names of the environment variables that hold your Gemini keys, tried in order.
+TRANSCRIBE_GEMINI_KEYS=GEMINI_API_KEY
+# With the default chain, Whisper (Cloudflare, then Groq) follows Gemini only for an explicit --lang that is one code other than ro;
+# TRANSCRIBE_PROVIDERS replaces that default.
+# Zero keeps Cloudflare usage within the free allowance.
+TRANSCRIBE_CF_MONTHLY_CAP_USD=0
+# Set the path to your own local engine and preserve the placeholders.
+# TRANSCRIBE_LOCAL_CMD=python /path/to/engine.py {input} {output} {language}
+# Texts of a recorder kept outside the cache: roots with audio/<name>.<ext> and texto/<name>.txt, ':' separated.
+# TRANSCRIBE_TEXT_DIRS=/path/to/recorder/*

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "transcribe"
+version = "0.2.0"
+license = "MIT"
+license-files = ["LICENSE"]
+description = "Audio/video/PDF to text: Cloudflare Workers AI Whisper with a spend cap, a local engine fallback, and local PDF extraction."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "openai==3.13.0",
+    "pymupdf==1.28.2",
+    "rich==15.0.0",
+    "typer==0.27.2",
+]
+
+[project.scripts]
+transcribe = "transcribe.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[dependency-groups]
+dev = ["pytest==9.2.0", "pytest-socket==0.8.1"]
+
+[tool.pytest.ini_options]
+addopts = "--disable-socket --allow-unix-socket"  # asyncio needs a local socketpair; network sockets stay blocked
+testpaths = ["tests"]
