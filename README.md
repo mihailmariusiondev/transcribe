@@ -221,8 +221,8 @@ PDF extraction.
  --context: names/jargon for spelling bias (≤224 tokens).
  --force: re-processes existing outputs and keeps the previous one as <output>.prevN — never
  deletes.
- Cost: a plain run uploads the audio to Google Gemini; sources with a finished output
- are skipped; --dry-run previews provider, seconds and cost without any API call.
+ Cost: a plain run uploads the audio to Google Gemini; sources with a finished output are skipped;
+ --dry-run previews provider, seconds and cost without any API call.
 
  Health check: transcribe doctor [--live] [--json] (offline: ffmpeg, secret names, paths,
  cool-down, Cloudflare budget; --live adds one free Groq GET /models, no audio)
