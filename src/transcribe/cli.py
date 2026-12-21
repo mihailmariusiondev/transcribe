@@ -1349,8 +1349,8 @@ def _extract_pdf_text(src: Path, source_name: str) -> tuple[str, bool]:
             f"# {Path(source_name).stem}\n\n"
             f"> Incomplete extraction of {result.page_count}-page PDF; review required.\n"
             f"> Unextracted or failed pages: {', '.join(map(str, result.incomplete_pages)) or 'unknown'}.\n>\n"
-            "> On-demand OCR (review before indexing): "
-            "`xberg extract --ocr true --ocr-language spa --force-ocr true FILE.pdf`.\n>\n"
+            "> No OCR here (it misreads digits). Turn the pages into images and read them: "
+            "`pdftoppm -r 150 -png FILE.pdf page` (Poppler).\n>\n"
             "> Visible marker: the file is NOT lost. Manual review pending.\n\n" + result.text
         ), False
     return result.text or "> Blank PDF: no text or graphical content.", True
@@ -1837,7 +1837,7 @@ def _doctor() -> dict[str, Any]:
     except (OSError, ValueError) as exc:
         cloudflare_budget = None
         problems.append(f"Could not read the Cloudflare ledger: {exc}")
-    tools = {name: shutil.which(name) for name in ("ffmpeg", "ffprobe", "xberg")}
+    tools = {name: shutil.which(name) for name in ("ffmpeg", "ffprobe")}
     problems += [f"{name} is not on PATH" for name in ("ffmpeg", "ffprobe") if not tools[name]]
     problems += [f"{n} is neither in the environment nor in TRANSCRIBE_ENV_FILE ({SECRETS_FILE})" for n in missing]
     local_set = bool(optional_text("TRANSCRIBE_LOCAL_CMD"))
