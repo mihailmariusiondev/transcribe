@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Once an upload left, only a 4xx other than 403, 408 and 429 proves that it was refused: a 403, a 429, a challenge, a 3xx, an error inside a 200, a failed local engine after it or a full disk is exit 6 (it was exit 3, 5, 4 or 1 with `billed: false`). Keys still rotate and cool down as before, and a run with every key cooling is still exit 5.
+- Ctrl+C and SIGTERM end at once in the envelope (exit 6 with an upload in flight, else 1), without waiting for the request; an unexpected error ends in it too.
 - An upload whose answer was lost is exit 6: `outcome: "unconfirmed"`, `error.code: "upstream"`, `write_happened: "unknown"` (was exit 4, `write_unverified`, `null`); `data.files[].error_kind` and `billed` are unchanged. In a batch it decides the exit code before any other error.
 - An answer cut half-way (`http.client.IncompleteRead`) from Gemini or Cloudflare is that same lost answer; it ended as a local error, exit 1, as if nothing had been sent.
 - Docs: AGENTS.md, README, `config.example` and the skill describe the provider chain (`--provider`, else `TRANSCRIBE_PROVIDERS`, else the `gemini` default) instead of "Gemini only"; no code change.

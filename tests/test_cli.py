@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -116,14 +117,15 @@ def test_auth_error_exit_3(cli, capsys):
 
 def test_provider_error_text_is_redacted(cli, capsys):
     echoed = "Invalid API Key SECRET_CANARY, Authorization: Bearer abcdefgh12345678, other gsk_0123456789abcdef"
-    assert cli(str(cli.tone), "--json", groq=status_error(openai.PermissionDeniedError, 403, message=echoed)) == 3
+    assert cli(str(cli.tone), "--json", groq=status_error(openai.PermissionDeniedError, 403, message=echoed)) == 6
     message = envelope(capsys)["error"]["message"]  # envelope() also asserts the key never reaches stdout
     assert "abcdefgh12345678" not in message and "gsk_0123456789abcdef" not in message and "[redacted]" in message
 
 
-def test_rate_limit_exit_5_with_durable_cooldown(cli, capsys, monkeypatch):
-    assert cli(str(cli.tone), "--json", groq=status_error(openai.RateLimitError, 429, {"retry-after": "120"})) == 5
-    assert envelope(capsys)["error"]["retryable"] is False
+def test_a_429_is_exit_6_with_a_durable_cooldown_and_the_next_run_exit_5(cli, capsys, monkeypatch):
+    assert cli(str(cli.tone), "--json", groq=status_error(openai.RateLimitError, 429, {"retry-after": "120"})) == 6
+    error = envelope(capsys)["error"]
+    assert (error["retryable"], error["write_happened"]) == (False, "unknown") and "transcribe doctor" in error["next_step"]
     assert json.loads((cli.home / "state" / "transcribe" / "groq-keys.json").read_text())["GROQ_API_KEY"]["until"] > 0
     cli.uploads.clear()
 
@@ -238,9 +240,11 @@ def test_timestamps_srt_and_output_file(cli, capsys):
 @pytest.mark.parametrize(("status", "headers", "body", "exit_code", "kind", "field"), [
     (200, {"content-type": "application/json"}, {"segments": [{"start": 0, "end": 1}]}, 4, "drift", "$.segments[0].text"),
     (401, {"content-type": "application/json"}, {"error": {"message": "API key expired"}}, 3, "auth", None),
-    (403, {"content-type": "application/json"}, {"error": {"message": "Access forbidden"}}, 3, "auth", None),
-    (403, {"cf-mitigated": "challenge"}, None, 5, "challenge", None),
-    (429, {"retry-after": "120"}, None, 5, "rate_limited", None),
+    (403, {"content-type": "application/json"}, {"error": {"message": "Access forbidden"}}, 6, "unconfirmed", None),
+    (403, {"cf-mitigated": "challenge"}, None, 6, "unconfirmed", None),
+    (429, {"retry-after": "120"}, None, 6, "unconfirmed", None),
+    (304, {}, None, 6, "unconfirmed", None),
+    (404, {"content-type": "application/json"}, {"error": {"message": "no such model"}}, 4, "rejected", None),
 ])
 def test_response_via_sdk(cli, capsys, monkeypatch, status, headers, body, exit_code, kind, field):
     calls = []
@@ -260,7 +264,8 @@ def test_response_via_sdk(cli, capsys, monkeypatch, status, headers, body, exit_
     monkeypatch.setattr(cli.mod, "_get_groq_client", lambda name: client)
     assert cli(str(cli.tone), "--timestamps", "--json") == exit_code
     result = envelope(capsys)
-    assert result["outcome"] == kind and result["error"]["code"] == kind
+    assert result["outcome"] == kind and result["error"]["code"] == ("upstream" if exit_code == 6 else kind)
+    assert result["error"]["write_happened"] == ("unknown" if exit_code == 6 else kind == "drift")
     assert calls == ["/openai/v1/audio/transcriptions"]
     if field:
         assert field in result["error"]["message"] and "transcribe --timestamps" in result["error"]["message"]
@@ -529,7 +534,7 @@ def test_free_plan_error_blocks_cloudflare_for_the_day(cf, capsys):
 def test_both_providers_failing_reports_both(cf, capsys, monkeypatch):
     cf.cf_reply["value"] = (500, {"success": False, "errors": []})
     monkeypatch.setenv("TRANSCRIBE_LOCAL_CMD", f"{sys.executable} -c 'raise SystemExit(3)'")
-    assert cf(str(cf.tone), "--json") == 1
+    assert cf(str(cf.tone), "--json") == 6  # the local engine failed too, but the upload before it may have been billed
     message = envelope(capsys)["error"]["message"]
     assert "cloudflare:" in message and "local:" in message and "exit 3" in message
 
@@ -1171,7 +1176,7 @@ def test_gemini_refused_key_is_retired_and_the_next_serves(gem, capsys):
 def test_gemini_alone_reports_the_exit_code(gem, capsys, monkeypatch):
     monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
     daily = {"error": {"status": "RESOURCE_EXHAUSTED", "message": f"x {KEY1}", "details": [{"quotaId": "RequestsPerDay"}]}}
-    for reply, code, kind in (((403, {}, {"error": {"message": f"x {KEY1}"}}), 3, "auth"), (busy(503), 6, "unconfirmed"), ((429, {}, daily), 5, "rate_limited")):
+    for reply, code, kind in (((403, {}, {"error": {"message": f"x {KEY1}"}}), 6, "unconfirmed"), (busy(503), 6, "unconfirmed"), ((429, {}, daily), 6, "unconfirmed"), ((401, {}, {}), 3, "auth"), ((302, {}, {}), 6, "unconfirmed")):
         gem.gem_state["generate"] = reply
         (gem.home / "state" / "transcribe" / "gemini-keys.json").unlink(missing_ok=True)  # each case starts with fresh keys
         assert gem(str(gem.tone), "--json", "--force") == code
@@ -1518,3 +1523,62 @@ def test_runs_command_prints_the_last_records_as_table_or_envelope(gem, capsys):
     error = envelope(capsys)["error"]
     assert error["code"] == "usage" and "--lasst" in error["message"] and "runs --help" in error["next_step"]
     assert gem("runs", "--help") == 0 and "--last N" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("status", [200, 201, 302])
+def test_a_cloudflare_answer_that_is_no_plain_refusal_may_have_been_billed(cf, capsys, status):
+    cf.cf_reply["value"] = (status, {"success": False, "errors": [{"code": 1, "message": "try later"}]})
+    assert cf(str(cf.tone), "--json", "--provider", "cloudflare") == 6
+    assert envelope(capsys)["data"]["files"][0]["billed"] is None
+    cf.cf_reply["value"] = (400, {"success": False, "errors": [{"code": 1, "message": "bad audio"}]})
+    assert cf(str(cf.tone), "--json", "--provider", "cloudflare") == 4
+    assert envelope(capsys)["error"]["write_happened"] is False
+
+
+@pytest.mark.parametrize("failure", [OSError(28, "No space left on device"), ZeroDivisionError("bug")])
+def test_a_local_error_is_exit_6_after_the_upload_and_exit_1_before_it(cli, capsys, monkeypatch, failure):
+    def fail(*_args, **_kwargs):
+        raise failure
+    monkeypatch.setattr(cli.mod, "_write_output", fail)
+    assert cli(str(cli.tone), "--json") == 6 and len(cli.uploads) == 1
+    env = envelope(capsys)
+    assert (env["outcome"], env["error"]["write_happened"], env["data"]["files"][0]["billed"]) == ("unconfirmed", "unknown", None)
+    monkeypatch.setattr(cli.mod, "_snapshot_source", fail)
+    assert cli(str(cli.tone), "--json") == 1 and len(cli.uploads) == 1
+    assert envelope(capsys)["error"]["write_happened"] is False
+
+
+@pytest.mark.parametrize(("sent", "ctrl_c"), [(signal.SIGINT, signal.default_int_handler), (signal.SIGTERM, signal.default_int_handler),
+                                              (signal.SIGTERM, signal.SIG_IGN)])  # a job in the background starts with SIGINT ignored
+def test_a_signal_ends_in_the_envelope(cli, capsys, monkeypatch, sent, ctrl_c):
+    old, old_int = signal.signal(signal.SIGTERM, signal.default_int_handler), signal.signal(signal.SIGINT, ctrl_c)
+    monkeypatch.setattr(cli.mod.os, "_exit", sys.exit)
+
+    async def stopped(*_args, **_kwargs):
+        os.kill(os.getpid(), sent)
+        await asyncio.sleep(5)
+    client = SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=stopped)))
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(cli.mod, "_get_groq_client", lambda _name: client)
+            assert cli(str(cli.tone), "--json") == 6
+        env = envelope(capsys)
+        assert (env["outcome"], env["error"]["write_happened"], env["error"]["retryable"]) == ("unconfirmed", "unknown", False)
+        assert not list((cli.home / "cache" / "transcribe" / "locks").glob("*.lock"))  # cleaned up before the exit
+        monkeypatch.setattr(cli.mod, "_snapshot_source", stopped)
+        assert cli(str(cli.tone), "--json") == 1
+        env = envelope(capsys)
+        assert (env["outcome"], env["error"]["write_happened"]) == ("error", False)
+    finally:
+        signal.signal(signal.SIGTERM, old)
+        signal.signal(signal.SIGINT, old_int)
+
+
+def test_a_full_disk_behind_stdout_leaves_the_exit_code(cli, monkeypatch, tmp_path):
+    def full(_envelope):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(cli.mod, "_emit", full)
+    for argv, code in (([], 6), (["--dry-run"], 1)):
+        with monkeypatch.context() as patched:
+            patched.setattr(sys, "stdout", sys.stdout)  # main replaces it: put it back
+            assert cli(str(cli.tone), "--json", "--force", *argv) == code

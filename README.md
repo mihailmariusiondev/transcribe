@@ -158,10 +158,10 @@ PDF extraction.
 - 0 — Success, skipped output or preview
 - 1 — Local failure or incomplete output
 - 2 — Invalid arguments or missing input
-- 3 — Provider authentication failure
+- 3 — Provider answered 401, or no usable key
 - 4 — Provider rejection, schema change, unavailable connection
-- 5 — Rate limit, access block or budget refusal
-- 6 — Upload sent, outcome unconfirmed (a timeout, a lost or cut answer, a 5xx): it may have been billed
+- 5 — Every key cooling, or budget refusal: nothing was sent
+- 6 — Upload sent, outcome unconfirmed (a timeout, a lost or cut answer, a 403, 408, 429 or 5xx, Ctrl+C, a local error after it): it may have been billed
 
 ## Command reference
 

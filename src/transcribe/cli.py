@@ -21,10 +21,13 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import socket
 import sys
 import tempfile
+import threading
 import time
+import traceback
 from typing import TYPE_CHECKING, Annotated, Any
 import unicodedata
 import urllib.error
@@ -52,7 +55,7 @@ from transcribe.runtime import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
     from openai import AsyncOpenAI
 
@@ -140,10 +143,10 @@ EXIT_CODES = {
     "0": "ok (or dry run / doctor clean)",
     "1": "local failure: a file failed locally, a dry-run file could not be planned, or doctor found a problem",
     "2": "usage: bad arguments, missing input path, nothing transcribable",
-    "3": "auth: the provider (Groq or Cloudflare) answered 401/403 (key missing, invalid or not allowed)",
+    "3": "auth: the provider answered 401, or no usable key is set; nothing was billed",
     "4": "upstream: drift, the provider rejected the request, or unavailable (connect failed, nothing sent, retryable)",
-    "5": "blocked: provider 429, challenge, every Groq key cooling or exhausted Cloudflare budget; retryable false",
-    "6": "unconfirmed: a timeout, a lost answer or a 5xx after the upload was sent; it may have been billed, never retried",
+    "5": "blocked: every key cooling or exhausted Cloudflare budget, nothing sent; retryable false",
+    "6": "unconfirmed: an upload was sent and nothing proves that it was refused (a timeout, a lost answer, a 403, 408, 429 or 5xx, Ctrl+C, a local error after it); it may have been billed, never retried",
 }
 
 _MIME_BY_EXTENSION = {
@@ -197,6 +200,26 @@ def _load_secrets() -> None:
         load_secrets_file(SECRETS_FILE, names=tuple(dict.fromkeys((*SECRET_NAMES, *groq_key_names(), *gemini_key_names()))))
 
 
+_open_uploads = 0  # uploads of this process that left and nothing proves refused: whatever stops the run now is exit 6 (_failed, _stopped)
+
+
+@contextlib.contextmanager
+def _upload() -> Iterator[None]:
+    """Around one paid request. It stays open unless the ProviderError raised inside says ``billed=False``: nothing left, or a plain refusal."""
+    global _open_uploads  # noqa: PLW0603
+    run = _RUN.get()
+    opened = {} if run is None else run
+    _open_uploads += 1
+    opened["open"] = opened.get("open", 0) + 1
+    try:
+        yield
+    except ProviderError as exc:
+        if exc.billed is False:
+            _open_uploads -= 1
+            opened["open"] -= 1
+        raise
+
+
 def _get_groq_client(name: str) -> AsyncOpenAI:
     from openai import AsyncOpenAI  # noqa: PLC0415 - construct only when Groq is used
 
@@ -244,14 +267,19 @@ async def _groq_transcribe_audio(
         message = f"every Groq key is cooling ({row['reason']}), next in {row['seconds_left']} s; nothing sent"
         raise ProviderError(message, 3 if refused else 5, "auth" if refused else "rate_limited", billed=False)
     for name in names:
+        client = _get_groq_client(name)
         try:
-            transcription = await _get_groq_client(name).audio.transcriptions.create(file=file_arg, **fields)
-            break
-        except APIError as exc:
-            error = _provider_error(exc, name)
-            if error.kind not in _KEY_BLOCKS:
-                raise error from exc
-            log.warning("Groq key %s: %s; trying the next key", name, error.kind)
+            with _upload():
+                try:
+                    transcription = await client.audio.transcriptions.create(file=file_arg, **fields)
+                    break
+                except APIError as exc:
+                    raise _provider_error(exc, name) from exc
+        except ProviderError as exc:
+            if exc.kind not in _KEY_BLOCKS:
+                raise
+            log.warning("Groq key %s: %s; trying the next key", name, exc.kind)
+            error = exc
     else:
         raise error  # every key answered 401/403/429/challenge: the last one's error
     if timestamps:
@@ -343,10 +371,10 @@ def _gemini_error(status: int, body: dict[str, Any], headers: dict[str, str] | N
     failure = body.get("error") if isinstance(body.get("error"), dict) else {}
     detail = _redact(str(failure.get("message") or "no detail"))
     if status in (401, 403) or "API_KEY_INVALID" in json.dumps(failure):  # an invalid key answers 400
-        return ProviderError(f"Gemini refused the key (HTTP {status}): {detail}", 3, "auth", billed=False, http=status)
+        return ProviderError(f"Gemini refused the key (HTTP {status}): {detail}", 3, "auth", billed=None if status == 403 else False, http=status)  # noqa: PLR2004
     if status == 429 or failure.get("status") == "RESOURCE_EXHAUSTED":  # noqa: PLR2004
-        return ProviderError(f"Gemini rate limit reached (HTTP {status}): {detail}", 5, "rate_limited", billed=False, wait=_gemini_cool_seconds(body, headers or {}), http=status)
-    if status >= 500 or status == 408:  # noqa: PLR2004
+        return ProviderError(f"Gemini rate limit reached (HTTP {status}): {detail}", 5, "rate_limited", billed=None, wait=_gemini_cool_seconds(body, headers or {}), http=status)
+    if not 400 <= status < 500 or status == 408:  # noqa: PLR2004 -- only another 4xx proves that the request was refused
         return ProviderError(f"Gemini answered HTTP {status}: {detail}", 6, "write_unverified", billed=None, http=status)
     if status == 404:  # noqa: PLR2004 -- this model does not exist for this key: skip the pair until the next provider day, the rest of the chain still works
         return ProviderError(f"Gemini model not available for this key (HTTP 404): {detail}", 4, "rejected", billed=False, wait=_until_pacific_midnight(), http=status)
@@ -498,7 +526,8 @@ async def _gemini_ask(model: str, rpm: int, url: str, payload: bytes, seconds: f
         name, _ = await _gemini_slot({model: rpm})
         started, usage = time.monotonic(), None
         try:
-            body = await _gemini_call(os.environ[name].strip(), url, payload, timeout)
+            with _upload():
+                body = await _gemini_call(os.environ[name].strip(), url, payload, timeout)
             usage = body.get("usageMetadata")
             text = _gemini_text(body, seconds)
             _attempt(model, name, piece, started, usage=usage)
@@ -658,10 +687,10 @@ def _cf_error(status: int, reply: dict[str, Any], day: str, estimate: float) -> 
     if blocked:
         return ProviderError(f"Cloudflare free allowance used up: {detail}", 5, "rate_limited", billed=False)
     if status in (401, 403):
-        return ProviderError(f"Cloudflare refused the token (HTTP {status}): {detail}", 3, "auth", billed=False)
+        return ProviderError(f"Cloudflare refused the token (HTTP {status}): {detail}", 3, "auth", billed=None if status == 403 else False)  # noqa: PLR2004
     if status == 429:  # noqa: PLR2004
-        return ProviderError(f"Cloudflare rate limit (HTTP 429): {detail}", 5, "rate_limited", billed=False)
-    if status >= 500 or status == 408:  # noqa: PLR2004
+        return ProviderError(f"Cloudflare rate limit (HTTP 429): {detail}", 5, "rate_limited", billed=None)
+    if not 400 <= status < 500 or status == 408:  # noqa: PLR2004 -- only another 4xx proves that the request was refused, an error inside a 200 does not
         return ProviderError(f"upload sent, answer lost ({detail}); it may have been billed, not retried", 6, "write_unverified", billed=None)
     return ProviderError(f"Cloudflare rejected the request (HTTP {status}): {detail}", 4, "rejected", billed=False)
 
@@ -686,15 +715,16 @@ async def _cf_transcribe_audio(
     day = await asyncio.to_thread(budget.reserve, estimate, cap_usd=cap, free=free)
     if day is None:
         raise _cf_budget_error(seconds, cap)
-    try:
-        status, reply = await asyncio.to_thread(_cf_post, model, payload, credentials)
-    except (OSError, HTTPException) as exc:  # an answer cut half-way is an HTTPException
-        if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError)):
-            budget.adjust(day, -estimate)
-            raise ProviderError(f"Cloudflare unreachable, nothing sent ({_redact(str(exc))})", 4, "unavailable", billed=False) from exc
-        raise ProviderError(f"upload sent, answer lost ({_redact(str(exc))}); it may have been billed, not retried", 6, "write_unverified", billed=None) from exc
-    if status != 200 or reply.get("success") is not True:  # noqa: PLR2004
-        raise _cf_error(status, reply, day, estimate)
+    with _upload():
+        try:
+            status, reply = await asyncio.to_thread(_cf_post, model, payload, credentials)
+        except (OSError, HTTPException) as exc:  # an answer cut half-way is an HTTPException
+            if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError)):
+                budget.adjust(day, -estimate)
+                raise ProviderError(f"Cloudflare unreachable, nothing sent ({_redact(str(exc))})", 4, "unavailable", billed=False) from exc
+            raise ProviderError(f"upload sent, answer lost ({_redact(str(exc))}); it may have been billed, not retried", 6, "write_unverified", billed=None) from exc
+        if status != 200 or reply.get("success") is not True:  # noqa: PLR2004
+            raise _cf_error(status, reply, day, estimate)
     result = reply.get("result")
     usage = result.get("usage") if isinstance(result, dict) else None
     neurons = usage.get("neurons") if isinstance(usage, dict) else None
@@ -840,15 +870,15 @@ def _provider_error(exc: Exception, key: str) -> ProviderError:
         refused = status == 401 or (status == 403 and not challenge)  # noqa: PLR2004
         wait = groq_keys.cool(key, 86400 if restricted else _retry_after(headers, 3600 if refused else 60), "rate_limited" if status == 429 else "refused")  # noqa: PLR2004
     if challenge:
-        error = ProviderError("Groq returned an HTTP challenge; request halted", 5, "challenge", billed=False)
+        error = ProviderError("Groq returned an HTTP challenge; request halted", 5, "challenge", billed=None)
     elif restricted or status in (401, 403):
-        error = ProviderError(f"Groq refused the key (HTTP {status}): {detail}", 3, "auth", billed=False)
+        error = ProviderError(f"Groq refused the key (HTTP {status}): {detail}", 3, "auth", billed=None if status == 403 else False)  # noqa: PLR2004
     elif status == 429:  # noqa: PLR2004
-        error = ProviderError(f"Groq rate limit (HTTP 429), cool-down {wait} s: {detail}", 5, "rate_limited", billed=False)
+        error = ProviderError(f"Groq rate limit (HTTP 429), cool-down {wait} s: {detail}", 5, "rate_limited", billed=None)
     elif isinstance(exc, APIConnectionError) and isinstance(exc.__cause__, (httpx2.ConnectError, httpx2.ConnectTimeout)):
         # DNS/TCP/TLS connect failed: no request byte left this machine, so nothing can be billed
         return ProviderError(f"Groq unreachable, nothing sent ({detail})", 4, "unavailable", billed=False)
-    elif isinstance(exc, APIConnectionError) or (status or 0) >= 500 or status == 408:  # noqa: PLR2004
+    elif not 400 <= (status or 0) < 500 or status == 408:  # noqa: PLR2004 -- no answer, or one that is no plain refusal
         return ProviderError(f"upload sent, answer lost ({detail}); it may have been billed, not retried", 6, "write_unverified", billed=None)
     else:
         return ProviderError(f"Groq rejected the request (HTTP {status}): {detail}", 4, "rejected", billed=False)
@@ -1573,6 +1603,13 @@ async def _transcribe_one(
         return result
 
 
+def _failed(src: Path, run: dict[str, Any], detail: str, code: int = 1, kind: str = "local", billed: bool | None = False) -> _Result:
+    """An error result: once an upload of this file left and was not plainly refused, any failure that does not know better is unconfirmed."""
+    if run.get("open") and billed is not True:
+        code, billed = 6, None
+    return _Result(src, _ERROR, detail, code, kind, billed)
+
+
 async def _transcribe_file(
     src: Path, opts: TranscribeOptions, out_dir: Path, run: dict[str, Any], *, force: bool
 ) -> _Result:
@@ -1610,7 +1647,7 @@ async def _transcribe_file(
                 run["chars"] = len(text.strip())
                 if not text.strip():
                     run["outcome"] = "empty"
-                    return _Result(src, _OK, "") if opts.allow_empty else _Result(src, _ERROR, "empty transcription")
+                    return _Result(src, _OK, "") if opts.allow_empty else _Result(src, _ERROR, "empty transcription", billed=bool(run.get("open")))
                 meta = LedgerMeta(
                     src=src,
                     digest=digest,
@@ -1636,10 +1673,10 @@ async def _transcribe_file(
                 return _Result(src, _OK if complete else _ERROR, str(dest))
     except ProviderError as exc:
         log.error("transcribe failed: %s: %s", src, exc)  # noqa: TRY400 -- the message is the whole story
-        return _Result(src, _ERROR, str(exc), exc.exit_code, exc.kind, exc.billed)
-    except _TRANSCRIBE_ERRORS as exc:
+        return _failed(src, run, str(exc), exc.exit_code, exc.kind, exc.billed)
+    except Exception as exc:  # one file's failure, whatever it is, neither stops the others nor hides an upload
         log.exception("transcribe failed: %s", src)
-        return _Result(src, _ERROR, str(exc))
+        return _failed(src, run, str(exc) or type(exc).__name__)
     finally:
         if snapshot is not None:
             _remove_snapshot(snapshot)
@@ -2079,7 +2116,15 @@ def transcribe(
         raise typer.Exit(5)
     out_dir.mkdir(parents=True, exist_ok=True)
     say.print(f"Procesando {len(targets)} fichero(s) → {out_dir} (jobs={jobs})")
-    results = asyncio.run(_run(targets, opts, out_dir, jobs, force=force))
+    async def run_all() -> list[_Result]:
+        try:
+            return await _run(targets, opts, out_dir, jobs, force=force)
+        except asyncio.CancelledError:  # Ctrl+C or SIGTERM: the files are cleaned up; the thread of a request in flight can still take half an hour, so do not wait for it
+            code = _stopped("Interrupted.", json_out=json_out)
+            sys.stdout.flush()
+            os._exit(code)
+
+    results = asyncio.run(run_all())
 
     ok = [r for r in results if r.status == _OK]
     skipped = [r for r in results if r.status == _SKIPPED]
@@ -2130,7 +2175,7 @@ def transcribe(
              else "Report the changed field. Groq accepted the upload and may have billed it; do not replay automatically." if drifted
              else "Groq rejected the upload. Correct the request before retrying.",
              5: "Groq blocked the request: wait for the cool-down (`transcribe doctor --json`), then rerun the same command.",
-             6: "Check data.files[].billed: null means the provider may have charged that upload. Rerun only if paying again is fine."}[code],
+             6: _MAYBE_BILLED}[code],
             retryable=code == 1 or unsent,
             written=bool(ok) or any(r.billed is True or r.detail.endswith(".md") for r in errors),
         ) if errors else None
@@ -2141,7 +2186,47 @@ def transcribe(
         raise typer.Exit(code)
 
 
+_MAYBE_BILLED = "Check data.files[].billed: null means the provider may have charged that upload. Rerun only if paying again is fine (after the cool-down, if `transcribe doctor --json` shows one)."
+
+
+def _stopped(message: str, *, json_out: bool) -> int:
+    """The envelope and exit code of a run that did not finish: 6 when an upload had left, else 1."""
+    code = 6 if _open_uploads else 1
+    err.print(f"[red]{message}[/]")
+    if json_out:
+        try:
+            _emit(_envelope("unconfirmed", code, error=_error("upstream", message, "An upload had been sent: the provider may have charged it. Rerun only if paying again is fine.", written="unknown"))
+                  if _open_uploads else _envelope("error", code, error=_error("error", message, "Nothing was sent. Run the same command again; finished outputs are skipped.")))
+            sys.stdout.flush()
+        except OSError:  # a full disk or a closed pipe behind stdout: the exit code still says it
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: PTH123, SIM115 -- so that the interpreter does not fail again on exit
+    return code
+
+
+def _terminated(*_args: object) -> None:
+    """SIGTERM is Ctrl+C: asyncio's handler inside a run. A background job starts with SIGINT ignored, and must still stop."""
+    handler = signal.getsignal(signal.SIGINT)
+    (handler if callable(handler) else signal.default_int_handler)(signal.SIGINT, None)
+
+
 def main() -> None:
+    global _open_uploads  # noqa: PLW0603
+    _open_uploads = 0
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _terminated)
+    try:
+        _main()
+        sys.stdout.flush()
+    except KeyboardInterrupt:
+        sys.exit(_stopped("Interrupted.", json_out="--json" in sys.argv))
+    except Exception as exc:
+        if type(exc).__name__ == "Abort":  # click's name for Ctrl+C
+            sys.exit(_stopped("Interrupted.", json_out="--json" in sys.argv))
+        traceback.print_exc()
+        sys.exit(_stopped(f"Unexpected {type(exc).__name__}: {_redact(str(exc))}", json_out="--json" in sys.argv))
+
+
+def _main() -> None:
     if sys.argv[1:] == ["--self-check"]:
         with tempfile.TemporaryDirectory() as raw:
             _self_check(Path(raw))
@@ -2388,11 +2473,11 @@ def _self_check_provider_errors(root: Path) -> None:
     with patch.object(paths, "STATE_DIR", root), patch.dict(os.environ, {"GROQ_API_KEY": "fixture", "TRANSCRIBE_GROQ_KEYS": "GROQ_API_KEY"}):
         cases = [
             (status(openai.AuthenticationError, 401, {"retry-after": "5"}), 3, "auth", False),
-            (status(openai.PermissionDeniedError, 403, {"retry-after": "5"}), 3, "auth", False),
+            (status(openai.PermissionDeniedError, 403, {"retry-after": "5"}), 3, "auth", None),
             (status(openai.InternalServerError, 502), 6, "write_unverified", None),
             (openai.APITimeoutError(request=request), 6, "write_unverified", None),
             (status(openai.BadRequestError, 400), 4, "rejected", False),
-            (status(openai.RateLimitError, 429, {"retry-after": "7"}), 5, "rate_limited", False),
+            (status(openai.RateLimitError, 429, {"retry-after": "7"}), 5, "rate_limited", None),
         ]
         for exc, code, kind, billed in cases:
             error = _provider_error(exc, "GROQ_API_KEY")
