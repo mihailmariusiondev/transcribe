@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The Cloudflare ledger keeps the neurons of an upload answered 403 or 429, which may have been billed (it gave them back, so the monthly cap could be passed); only the "free allowance used up" error still gives them back.
+- Ctrl+C or SIGTERM in a batch is exit 6 only when an unfinished file has an upload in doubt; with finished files alone it is exit 1, `write_happened: true`.
+- Exit 6 after a refused key (403) says to fix the key first, and its description no longer says "never retried": within a run Gemini asks again after a 5xx or a lost answer.
 - Once an upload left, only a 4xx other than 403, 408 and 429 proves that it was refused: a 403, a 429, a challenge, a 3xx, an error inside a 200, a failed local engine after it or a full disk is exit 6 (it was exit 3, 5, 4 or 1 with `billed: false`). Keys still rotate and cool down as before, and a run with every key cooling is still exit 5.
 - Ctrl+C and SIGTERM end at once in the envelope (exit 6 with an upload in flight, else 1), without waiting for the request; an unexpected error ends in it too.
 - An upload whose answer was lost is exit 6: `outcome: "unconfirmed"`, `error.code: "upstream"`, `write_happened: "unknown"` (was exit 4, `write_unverified`, `null`); `data.files[].error_kind` and `billed` are unchanged. In a batch it decides the exit code before any other error.

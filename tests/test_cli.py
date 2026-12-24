@@ -1582,3 +1582,60 @@ def test_a_full_disk_behind_stdout_leaves_the_exit_code(cli, monkeypatch, tmp_pa
         with monkeypatch.context() as patched:
             patched.setattr(sys, "stdout", sys.stdout)  # main replaces it: put it back
             assert cli(str(cli.tone), "--json", "--force", *argv) == code
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_the_ledger_keeps_what_a_403_or_429_may_have_billed(cf, capsys, status):
+    cf.cf_reply["value"] = (status, {"success": False, "errors": [{"code": 1, "message": "no"}]})
+    assert cf(str(cf.tone), "--json", "--provider", "cloudflare") == 6
+    assert envelope(capsys)["data"]["files"][0]["billed"] is None and sum(ledger(cf)["days"].values()) == 2  # 2 s of audio
+    for refused in ((400, [{"code": 1, "message": "bad audio"}]), (429, [{"code": 3036, "message": "daily free allocation used up"}])):
+        cf.cf_reply["value"] = (refused[0], {"success": False, "errors": refused[1]})
+        cf(str(cf.tone), "--json", "--provider", "cloudflare")
+        assert sum(ledger(cf)["days"].values()) == 2  # a plain refusal and the known "nothing left" code give it back
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize(("second", "code", "happened"), [("waiting", 1, True), ("uploading", 6, "unknown")])
+def test_ctrl_c_in_a_batch_counts_only_unfinished_files(cli, capsys, monkeypatch, second, code, happened):
+    other = cli.home / "zz.wav"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=1", str(other)], check=True)
+    monkeypatch.setattr(cli.mod.os, "_exit", sys.exit)
+    snapshot, calls = cli.mod._snapshot_source, []
+
+    async def stopped():
+        os.kill(os.getpid(), signal.SIGINT)
+        await asyncio.sleep(5)
+
+    async def create(**_arguments):
+        calls.append(1)
+        if len(calls) > 1:
+            await stopped()
+        return "hola"
+
+    async def snapshot_or_stop(src):
+        if src == other and second == "waiting":
+            await stopped()
+        return await snapshot(src)
+    monkeypatch.setattr(cli.mod, "_get_groq_client", lambda _name: SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create))))
+    monkeypatch.setattr(cli.mod, "_snapshot_source", snapshot_or_stop)
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)  # a background job starts with it ignored
+    try:
+        assert cli(str(cli.tone), str(other), "--jobs", "1", "--json") == code
+    finally:
+        signal.signal(signal.SIGINT, old)
+    error = envelope(capsys)["error"]
+    assert error["write_happened"] == happened and ("Nothing was sent" not in error["next_step"])
+    assert len(calls) == (1 if second == "waiting" else 2)
+
+
+def test_a_403_on_a_key_says_to_fix_it_and_exit_6_promises_no_single_try(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
+    gem.gem_state["generate"] = (403, {}, {"error": {"message": "key blocked"}})
+    assert gem(str(gem.tone), "--json") == 6
+    assert "fix that key" in envelope(capsys)["error"]["next_step"]
+    (gem.home / "state" / "transcribe" / "gemini-keys.json").unlink()
+    gem.gem_state["generate"] = busy(503)
+    assert gem(str(gem.tone), "--json") == 6 and len(gem.gem_calls) > 3  # asked again
+    assert "fix that key" not in envelope(capsys)["error"]["next_step"]
+    assert "never retried" not in gem.mod.EXIT_CODES["6"]

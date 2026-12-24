@@ -146,7 +146,7 @@ EXIT_CODES = {
     "3": "auth: the provider answered 401, or no usable key is set; nothing was billed",
     "4": "upstream: drift, the provider rejected the request, or unavailable (connect failed, nothing sent, retryable)",
     "5": "blocked: every key cooling or exhausted Cloudflare budget, nothing sent; retryable false",
-    "6": "unconfirmed: an upload was sent and nothing proves that it was refused (a timeout, a lost answer, a 403, 408, 429 or 5xx, Ctrl+C, a local error after it); it may have been billed, never retried",
+    "6": "unconfirmed: an upload was sent and nothing proves that it was refused (a timeout, a lost answer, a 403, 408, 429 or 5xx, Ctrl+C, a local error after it); it may have been billed. Not run again by itself; within the run Gemini may already have asked again, and the next key or provider tried",
 }
 
 _MIME_BY_EXTENSION = {
@@ -201,6 +201,7 @@ def _load_secrets() -> None:
 
 
 _open_uploads = 0  # uploads of this process that left and nothing proves refused: whatever stops the run now is exit 6 (_failed, _stopped)
+_finished_uploads = 0  # those of finished files: an interrupt no longer leaves them in doubt
 
 
 @contextlib.contextmanager
@@ -682,7 +683,7 @@ def _cf_error(status: int, reply: dict[str, Any], day: str, estimate: float) -> 
     errors = [e for e in reply.get("errors") or [] if isinstance(e, dict)]
     detail = _redact("; ".join(str(e.get("message")) for e in errors) or "no detail")
     blocked = any(e.get("code") == _CF_FREE_ALLOWANCE_EXHAUSTED for e in errors)
-    if blocked or 400 <= status < 500 and status != 408:
+    if blocked or 400 <= status < 500 and status not in (403, 408, 429):  # what may have been billed stays in the ledger, or the cap can be passed
         budget.adjust(day, -estimate, blocked=blocked)
     if blocked:
         return ProviderError(f"Cloudflare free allowance used up: {detail}", 5, "rate_limited", billed=False)
@@ -1595,10 +1596,13 @@ def _record_run(src: Path, opts: TranscribeOptions, run: dict[str, Any], result:
 async def _transcribe_one(
     src: Path, opts: TranscribeOptions, out_dir: Path, sem: asyncio.Semaphore, *, force: bool
 ) -> _Result:
+    global _finished_uploads  # noqa: PLW0603
     async with sem:
         run: dict[str, Any] = {"attempts": [], "models_tried": [], "t0": time.monotonic()}
         _RUN.set(run)  # each file runs in its own task, so its own copy of the context
         result = await _transcribe_file(src, opts, out_dir, run, force=force)
+        if result.status == _OK:
+            _finished_uploads += run.get("open", 0)
         await asyncio.to_thread(_record_run, src, opts, run, result, round((time.monotonic() - run["t0"]) * 1000))
         return result
 
@@ -2120,7 +2124,7 @@ def transcribe(
         try:
             return await _run(targets, opts, out_dir, jobs, force=force)
         except asyncio.CancelledError:  # Ctrl+C or SIGTERM: the files are cleaned up; the thread of a request in flight can still take half an hour, so do not wait for it
-            code = _stopped("Interrupted.", json_out=json_out)
+            code = _stopped("Interrupted.", _open_uploads - _finished_uploads, json_out=json_out)
             sys.stdout.flush()
             os._exit(code)
 
@@ -2175,7 +2179,7 @@ def transcribe(
              else "Report the changed field. Groq accepted the upload and may have billed it; do not replay automatically." if drifted
              else "Groq rejected the upload. Correct the request before retrying.",
              5: "Groq blocked the request: wait for the cool-down (`transcribe doctor --json`), then rerun the same command.",
-             6: _MAYBE_BILLED}[code],
+             6: _MAYBE_BILLED + (_FIX_KEY if any(re.search("refused the (key|token)|all refused", r.detail) for r in errors) else "")}[code],
             retryable=code == 1 or unsent,
             written=bool(ok) or any(r.billed is True or r.detail.endswith(".md") for r in errors),
         ) if errors else None
@@ -2186,17 +2190,19 @@ def transcribe(
         raise typer.Exit(code)
 
 
+_FIX_KEY = " The provider refused a key: fix that key first (`transcribe doctor --json` lists the refused Groq and Gemini ones; Cloudflare's is CLOUDFLARE_WORKERS_AI_TOKEN)."
 _MAYBE_BILLED = "Check data.files[].billed: null means the provider may have charged that upload. Rerun only if paying again is fine (after the cool-down, if `transcribe doctor --json` shows one)."
 
 
-def _stopped(message: str, *, json_out: bool) -> int:
-    """The envelope and exit code of a run that did not finish: 6 when an upload had left, else 1."""
-    code = 6 if _open_uploads else 1
+def _stopped(message: str, uploads: int, *, json_out: bool) -> int:
+    """The envelope and exit code of a run that did not finish: 6 when ``uploads`` are in doubt, else 1."""
+    code = 6 if uploads else 1
     err.print(f"[red]{message}[/]")
     if json_out:
         try:
             _emit(_envelope("unconfirmed", code, error=_error("upstream", message, "An upload had been sent: the provider may have charged it. Rerun only if paying again is fine.", written="unknown"))
-                  if _open_uploads else _envelope("error", code, error=_error("error", message, "Nothing was sent. Run the same command again; finished outputs are skipped.")))
+                  if uploads else _envelope("error", code, error=_error("error", message, ("The finished files were answered; no other upload is in doubt." if _finished_uploads else "Nothing was sent.")
+                                                                         + " Run the same command again; finished outputs are skipped.", written=bool(_finished_uploads))))
             sys.stdout.flush()
         except OSError:  # a full disk or a closed pipe behind stdout: the exit code still says it
             sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: PTH123, SIM115 -- so that the interpreter does not fail again on exit
@@ -2210,20 +2216,20 @@ def _terminated(*_args: object) -> None:
 
 
 def main() -> None:
-    global _open_uploads  # noqa: PLW0603
-    _open_uploads = 0
+    global _open_uploads, _finished_uploads  # noqa: PLW0603
+    _open_uploads = _finished_uploads = 0
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, _terminated)
     try:
         _main()
         sys.stdout.flush()
     except KeyboardInterrupt:
-        sys.exit(_stopped("Interrupted.", json_out="--json" in sys.argv))
+        sys.exit(_stopped("Interrupted.", _open_uploads - _finished_uploads, json_out="--json" in sys.argv))
     except Exception as exc:
         if type(exc).__name__ == "Abort":  # click's name for Ctrl+C
-            sys.exit(_stopped("Interrupted.", json_out="--json" in sys.argv))
+            sys.exit(_stopped("Interrupted.", _open_uploads - _finished_uploads, json_out="--json" in sys.argv))
         traceback.print_exc()
-        sys.exit(_stopped(f"Unexpected {type(exc).__name__}: {_redact(str(exc))}", json_out="--json" in sys.argv))
+        sys.exit(_stopped(f"Unexpected {type(exc).__name__}: {_redact(str(exc))}", _open_uploads, json_out="--json" in sys.argv))  # finished ones count: nobody read their result
 
 
 def _main() -> None:
