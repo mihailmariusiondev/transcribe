@@ -2202,7 +2202,7 @@ def _stopped(message: str, uploads: int, *, json_out: bool) -> int:
         try:
             _emit(_envelope("unconfirmed", code, error=_error("upstream", message, "An upload had been sent: the provider may have charged it. Rerun only if paying again is fine.", written="unknown"))
                   if uploads else _envelope("error", code, error=_error("error", message, ("The finished files were answered; no other upload is in doubt." if _finished_uploads else "Nothing was sent.")
-                                                                         + " Run the same command again; finished outputs are skipped.", written=bool(_finished_uploads))))
+                                                                         + (" Run it again without --force: finished outputs are then skipped." if _finished_uploads else " Run the same command again."), written=bool(_finished_uploads))))
             sys.stdout.flush()
         except OSError:  # a full disk or a closed pipe behind stdout: the exit code still says it
             sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: PTH123, SIM115 -- so that the interpreter does not fail again on exit
