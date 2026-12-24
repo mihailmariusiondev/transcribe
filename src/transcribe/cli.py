@@ -13,6 +13,7 @@ from decimal import Decimal
 import email.utils
 import glob
 import hashlib
+from http.client import HTTPException
 import json
 import math
 import os
@@ -140,8 +141,9 @@ EXIT_CODES = {
     "1": "local failure: a file failed locally, a dry-run file could not be planned, or doctor found a problem",
     "2": "usage: bad arguments, missing input path, nothing transcribable",
     "3": "auth: the provider (Groq or Cloudflare) answered 401/403 (key missing, invalid or not allowed)",
-    "4": "upstream: drift, the provider rejected the request, unavailable (connect failed, nothing sent, retryable), or write_unverified (timeout/network/5xx after the upload was sent: it may have been billed; never retried)",
+    "4": "upstream: drift, the provider rejected the request, or unavailable (connect failed, nothing sent, retryable)",
     "5": "blocked: provider 429, challenge, every Groq key cooling or exhausted Cloudflare budget; retryable false",
+    "6": "unconfirmed: a timeout, a lost answer or a 5xx after the upload was sent; it may have been billed, never retried",
 }
 
 _MIME_BY_EXTENSION = {
@@ -345,7 +347,7 @@ def _gemini_error(status: int, body: dict[str, Any], headers: dict[str, str] | N
     if status == 429 or failure.get("status") == "RESOURCE_EXHAUSTED":  # noqa: PLR2004
         return ProviderError(f"Gemini rate limit reached (HTTP {status}): {detail}", 5, "rate_limited", billed=False, wait=_gemini_cool_seconds(body, headers or {}), http=status)
     if status >= 500 or status == 408:  # noqa: PLR2004
-        return ProviderError(f"Gemini answered HTTP {status}: {detail}", 4, "write_unverified", billed=None, http=status)
+        return ProviderError(f"Gemini answered HTTP {status}: {detail}", 6, "write_unverified", billed=None, http=status)
     if status == 404:  # noqa: PLR2004 -- this model does not exist for this key: skip the pair until the next provider day, the rest of the chain still works
         return ProviderError(f"Gemini model not available for this key (HTTP 404): {detail}", 4, "rejected", billed=False, wait=_until_pacific_midnight(), http=status)
     return ProviderError(f"Gemini rejected the request (HTTP {status}): {detail}", 4, "rejected", billed=False, http=status)
@@ -354,12 +356,12 @@ def _gemini_error(status: int, body: dict[str, Any], headers: dict[str, str] | N
 async def _gemini_call(key: str, url: str, data: bytes, timeout: float) -> dict[str, Any]:
     try:
         status, headers, body = await asyncio.to_thread(_gemini_http, "POST", url, {"x-goog-api-key": key, "Content-Type": "application/json"}, data, timeout)
-    except OSError as exc:
+    except (OSError, HTTPException) as exc:  # an answer cut half-way is an HTTPException
         if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
-            raise ProviderError(f"Gemini did not answer in {timeout:.0f} s", 4, "write_unverified", billed=None) from exc
+            raise ProviderError(f"Gemini did not answer in {timeout:.0f} s", 6, "write_unverified", billed=None) from exc
         if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError)):
             raise ProviderError(f"Gemini unreachable, nothing sent ({_redact(str(exc))})", 4, "unavailable", billed=False) from exc
-        raise ProviderError(f"request sent, answer lost ({_redact(str(exc))})", 4, "write_unverified", billed=None) from exc
+        raise ProviderError(f"request sent, answer lost ({_redact(str(exc))})", 6, "write_unverified", billed=None) from exc
     if status != 200:  # noqa: PLR2004
         raise _gemini_error(status, body, headers)
     return body
@@ -660,7 +662,7 @@ def _cf_error(status: int, reply: dict[str, Any], day: str, estimate: float) -> 
     if status == 429:  # noqa: PLR2004
         return ProviderError(f"Cloudflare rate limit (HTTP 429): {detail}", 5, "rate_limited", billed=False)
     if status >= 500 or status == 408:  # noqa: PLR2004
-        return ProviderError(f"upload sent, answer lost ({detail}); it may have been billed, not retried", 4, "write_unverified", billed=None)
+        return ProviderError(f"upload sent, answer lost ({detail}); it may have been billed, not retried", 6, "write_unverified", billed=None)
     return ProviderError(f"Cloudflare rejected the request (HTTP {status}): {detail}", 4, "rejected", billed=False)
 
 
@@ -686,11 +688,11 @@ async def _cf_transcribe_audio(
         raise _cf_budget_error(seconds, cap)
     try:
         status, reply = await asyncio.to_thread(_cf_post, model, payload, credentials)
-    except OSError as exc:
+    except (OSError, HTTPException) as exc:  # an answer cut half-way is an HTTPException
         if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError)):
             budget.adjust(day, -estimate)
             raise ProviderError(f"Cloudflare unreachable, nothing sent ({_redact(str(exc))})", 4, "unavailable", billed=False) from exc
-        raise ProviderError(f"upload sent, answer lost ({_redact(str(exc))}); it may have been billed, not retried", 4, "write_unverified", billed=None) from exc
+        raise ProviderError(f"upload sent, answer lost ({_redact(str(exc))}); it may have been billed, not retried", 6, "write_unverified", billed=None) from exc
     if status != 200 or reply.get("success") is not True:  # noqa: PLR2004
         raise _cf_error(status, reply, day, estimate)
     result = reply.get("result")
@@ -847,7 +849,7 @@ def _provider_error(exc: Exception, key: str) -> ProviderError:
         # DNS/TCP/TLS connect failed: no request byte left this machine, so nothing can be billed
         return ProviderError(f"Groq unreachable, nothing sent ({detail})", 4, "unavailable", billed=False)
     elif isinstance(exc, APIConnectionError) or (status or 0) >= 500 or status == 408:  # noqa: PLR2004
-        return ProviderError(f"upload sent, answer lost ({detail}); it may have been billed, not retried", 4, "write_unverified", billed=None)
+        return ProviderError(f"upload sent, answer lost ({detail}); it may have been billed, not retried", 6, "write_unverified", billed=None)
     else:
         return ProviderError(f"Groq rejected the request (HTTP {status}): {detail}", 4, "rejected", billed=False)
     return error
@@ -1772,7 +1774,7 @@ def _envelope(
 
 
 def _error(
-    code: str, message: str, next_step: str, *, retryable: bool = False, written: bool = False
+    code: str, message: str, next_step: str, *, retryable: bool = False, written: bool | str = False
 ) -> dict[str, Any]:
     return {
         "code": code,
@@ -2100,11 +2102,10 @@ def transcribe(
     say.print(
         f"\nResumen: {len(ok)} ok · {len(skipped)} saltados · {len(errors)} errores"
     )
-    # The worst error decides: blocked (5) > auth (3) > upstream (4) > local (1).
-    code = next((c for c in (5, 3, 4, 1) if any(r.code == c for r in errors)), 1) if errors else 0
+    # The worst error decides: unconfirmed upload (6) > blocked (5) > auth (3) > upstream (4) > local (1).
+    code = next((c for c in (6, 5, 3, 4, 1) if any(r.code == c for r in errors)), 1) if errors else 0
     worst = next((r for r in errors if r.code == code and r.kind == "drift"), None)
     worst = worst or next((r for r in errors if r.code == code), None)
-    unverified = any(r.billed is None for r in errors)
     drifted = any(r.kind == "drift" for r in errors)
     unsent = code == 4 and all(r.kind == "unavailable" for r in errors if r.code == 4)  # noqa: PLR2004
     if json_out:
@@ -2120,22 +2121,22 @@ def transcribe(
             "counts": {"ok": len(ok), "skipped": len(skipped), "error": len(errors)},
         }
         failure = _error(
-            "files_failed" if code == 1 else worst.kind,
+            "files_failed" if code == 1 else "upstream" if code == 6 else worst.kind,  # noqa: PLR2004
             f"{len(errors)} of {len(results)} file(s) failed: "
             + "; ".join(f"{r.path.name}: {'incomplete output written, review required' if r.detail.endswith('.md') else r.detail}" for r in errors),
             {1: "Fix the cause and rerun the same command; finished outputs are skipped, never redone.",
              3: "Wait for any cool-down shown by `transcribe doctor --json`, then fix the refused key (`groq_keys` there) and check it with `transcribe doctor --live --json`.",
              4: "Groq was unreachable and nothing was sent: rerun the same command later." if unsent
              else "Report the changed field. Groq accepted the upload and may have billed it; do not replay automatically." if drifted
-             else "Groq rejected the upload. Correct the request before retrying." if all(r.billed is False for r in errors)
-             else "Check data.files[].billed: null means Groq may have charged that upload. Rerun only if paying again is fine.",
-             5: "Groq blocked the request: wait for the cool-down (`transcribe doctor --json`), then rerun the same command."}[code],
+             else "Groq rejected the upload. Correct the request before retrying.",
+             5: "Groq blocked the request: wait for the cool-down (`transcribe doctor --json`), then rerun the same command.",
+             6: "Check data.files[].billed: null means the provider may have charged that upload. Rerun only if paying again is fine."}[code],
             retryable=code == 1 or unsent,
             written=bool(ok) or any(r.billed is True or r.detail.endswith(".md") for r in errors),
         ) if errors else None
-        if failure and unverified:
-            failure["write_happened"] = None  # a billed upload may have landed
-        _emit(_envelope(("error" if code == 1 else worst.kind) if errors else "ok", code, data, failure))
+        if failure and code == 6:  # noqa: PLR2004
+            failure["write_happened"] = "unknown"  # a billed upload may have landed
+        _emit(_envelope(("error" if code == 1 else "unconfirmed" if code == 6 else worst.kind) if errors else "ok", code, data, failure))  # noqa: PLR2004
     if errors:
         raise typer.Exit(code)
 
@@ -2388,8 +2389,8 @@ def _self_check_provider_errors(root: Path) -> None:
         cases = [
             (status(openai.AuthenticationError, 401, {"retry-after": "5"}), 3, "auth", False),
             (status(openai.PermissionDeniedError, 403, {"retry-after": "5"}), 3, "auth", False),
-            (status(openai.InternalServerError, 502), 4, "write_unverified", None),
-            (openai.APITimeoutError(request=request), 4, "write_unverified", None),
+            (status(openai.InternalServerError, 502), 6, "write_unverified", None),
+            (openai.APITimeoutError(request=request), 6, "write_unverified", None),
             (status(openai.BadRequestError, 400), 4, "rejected", False),
             (status(openai.RateLimitError, 429, {"retry-after": "7"}), 5, "rate_limited", False),
         ]

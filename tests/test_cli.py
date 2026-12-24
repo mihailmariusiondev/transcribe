@@ -1,7 +1,9 @@
 """Offline tests: Groq is faked, sockets are blocked by pytest-socket (--disable-socket). Needs ffmpeg/ffprobe."""
+import asyncio
 import base64
 import fcntl
 import hashlib
+from http.client import IncompleteRead
 import importlib
 import json
 import os
@@ -133,10 +135,10 @@ def test_rate_limit_exit_5_with_durable_cooldown(cli, capsys, monkeypatch):
     capsys.readouterr()
 
 
-def test_upstream_5xx_exit_4_never_retried(cli, capsys):
-    assert cli(str(cli.tone), "--json", groq=status_error(openai.InternalServerError, 502)) == 4
+def test_upstream_5xx_exit_6_never_retried(cli, capsys):
+    assert cli(str(cli.tone), "--json", groq=status_error(openai.InternalServerError, 502)) == 6
     env = envelope(capsys)
-    assert env["outcome"] == "write_unverified" and env["error"]["write_happened"] is None and len(cli.uploads) == 1
+    assert (env["outcome"], env["error"]["code"], env["error"]["write_happened"], len(cli.uploads)) == ("unconfirmed", "upstream", "unknown", 1)
 
 
 def connection_error(cause):
@@ -153,9 +155,9 @@ def test_connect_failure_is_not_billed_and_retryable(cli, capsys):
 
 
 def test_lost_answer_after_upload_stays_unverified(cli, capsys):
-    assert cli(str(cli.tone), "--json", groq=connection_error(httpx.ReadError("connection reset"))) == 4
+    assert cli(str(cli.tone), "--json", groq=connection_error(httpx.ReadError("connection reset"))) == 6
     env = envelope(capsys)
-    assert env["outcome"] == "write_unverified" and env["error"]["write_happened"] is None
+    assert (env["outcome"], env["error"]["code"], env["error"]["write_happened"]) == ("unconfirmed", "upstream", "unknown")
     assert env["data"]["files"][0]["billed"] is None and env["error"]["retryable"] is False
 
 
@@ -591,6 +593,21 @@ def test_network_failures_fall_back_and_count_only_what_may_have_been_sent(cf, c
     assert "- **Provider**: local" in body(envelope(capsys)) and sum(ledger(cf)["days"].values()) > 1  # worst case counted
 
 
+def cut_answer(*_args, **_kwargs):
+    raise IncompleteRead(b"{", 100)  # not an OSError
+
+
+def test_an_answer_cut_half_way_is_a_lost_answer_not_a_local_error(cf, capsys, monkeypatch):
+    monkeypatch.setattr(cf.mod, "_cf_post", cut_answer)
+    assert cf(str(cf.tone), "--json", "--provider", "cloudflare") == 6
+    env = envelope(capsys)
+    assert (env["outcome"], env["error"]["write_happened"], env["error"]["retryable"], env["data"]["files"][0]["billed"]) == ("unconfirmed", "unknown", False, None)
+    monkeypatch.setattr(cf.mod, "_gemini_http", cut_answer)
+    with pytest.raises(cf.mod.ProviderError) as lost:
+        asyncio.run(cf.mod._gemini_call("key", "https://example.invalid", b"", 1))
+    assert (lost.value.exit_code, lost.value.kind, lost.value.billed) == (6, "write_unverified", None)
+
+
 def test_batch_preview_consumes_balance_without_writing(cf, capsys, monkeypatch):
     second = cf.tone.with_name("second.wav")
     second.write_bytes(cf.tone.read_bytes())
@@ -994,7 +1011,7 @@ def test_gemini_every_model_failing_names_each_and_exits_with_the_last_kind(gem,
     monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
     monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
     gem.gem_state["generate"] = busy(503)
-    assert gem(str(gem.tone), "--json") == 4
+    assert gem(str(gem.tone), "--json") == 6
     message = envelope(capsys)["error"]["message"]
     assert "big: Gemini answered HTTP 503" in message and "small: Gemini answered HTTP 503" in message
 
@@ -1009,11 +1026,11 @@ def test_whisper_follows_gemini_only_for_one_explicit_language_that_is_not_roman
     assert [gem.mod._chain(None, language) for language in (None, "", "ro", "ro-RO", "es,ro", "es,en")] == [("gemini",)] * 6
     assert gem.mod._chain(None, "es") == gem.mod._chain(None, "en-GB") == ("gemini", "cloudflare", "groq")
     for flags in ((), ("-l", "ro"), ("-l", "es,ro")):  # Gemini cannot answer and Whisper must not step in
-        assert gem(str(gem.tone), "--json", "--force", *flags) == 4
+        assert gem(str(gem.tone), "--json", "--force", *flags) == 6
         assert calls == []
         capsys.readouterr()
     monkeypatch.setenv("TRANSCRIBE_LANG", "es")  # a configured default is not an explicit choice
-    assert gem(str(gem.tone), "--json", "--force") == 4 and calls == []
+    assert gem(str(gem.tone), "--json", "--force") == 6 and calls == []
     capsys.readouterr()
     assert gem(str(gem.tone), "--json", "--force", "-l", "es") == 0 and len(calls) == 1  # an explicit single language: the whole audio restarts on Cloudflare
     assert "- **Provider**: cloudflare" in body(envelope(capsys))
@@ -1056,7 +1073,7 @@ def test_a_short_note_whose_tries_all_hang_ends_well_inside_the_bots_900_s(gem, 
     monkeypatch.setattr(gem.mod.asyncio, "sleep", tick)
     monkeypatch.setattr(gem.mod, "_retry_clock", lambda: clock["now"])
     gem.gem_state["generate"] = hang
-    assert gem(str(note), "--json") == 4
+    assert gem(str(note), "--json") == 6
     capsys.readouterr()
     assert gem.gem_timeouts[0] == 120 and clock["now"] <= 500 and len(gem.gem_calls) < gem.mod._GEMINI_ATTEMPTS  # stopped by the time budget, not by the 6 tries
     assert len(set(gem.gem_models)) == 1  # no model after the first had time left
@@ -1154,7 +1171,7 @@ def test_gemini_refused_key_is_retired_and_the_next_serves(gem, capsys):
 def test_gemini_alone_reports_the_exit_code(gem, capsys, monkeypatch):
     monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
     daily = {"error": {"status": "RESOURCE_EXHAUSTED", "message": f"x {KEY1}", "details": [{"quotaId": "RequestsPerDay"}]}}
-    for reply, code, kind in (((403, {}, {"error": {"message": f"x {KEY1}"}}), 3, "auth"), (busy(503), 4, "write_unverified"), ((429, {}, daily), 5, "rate_limited")):
+    for reply, code, kind in (((403, {}, {"error": {"message": f"x {KEY1}"}}), 3, "auth"), (busy(503), 6, "unconfirmed"), ((429, {}, daily), 5, "rate_limited")):
         gem.gem_state["generate"] = reply
         (gem.home / "state" / "transcribe" / "gemini-keys.json").unlink(missing_ok=True)  # each case starts with fresh keys
         assert gem(str(gem.tone), "--json", "--force") == code
@@ -1456,7 +1473,7 @@ def test_run_record_of_a_cache_hit_names_where_it_came_from(gem, capsys):
 def test_run_record_of_a_failure_lists_every_attempt_without_the_key(gem, capsys, monkeypatch):
     monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
     gem.gem_state["generate"] = busy(503)  # the error text echoes KEY1
-    assert gem(str(gem.tone), "--json") == 4
+    assert gem(str(gem.tone), "--json") == 6
     capsys.readouterr()
     (record,) = run_records(gem)
     assert (record["outcome"], record["error"]["code"], record["chars"], record["pieces"]) == ("error", "write_unverified", None, 0)

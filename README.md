@@ -159,8 +159,9 @@ PDF extraction.
 - 1 — Local failure or incomplete output
 - 2 — Invalid arguments or missing input
 - 3 — Provider authentication failure
-- 4 — Provider rejection, schema change, unavailable connection or unverified upload
+- 4 — Provider rejection, schema change, unavailable connection
 - 5 — Rate limit, access block or budget refusal
+- 6 — Upload sent, outcome unconfirmed (a timeout, a lost or cut answer, a 5xx): it may have been billed
 
 ## Command reference
 
