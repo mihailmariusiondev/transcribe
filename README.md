@@ -82,8 +82,8 @@ resolved paths.
   built-in `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`).
   Up to 1 h the whole audio goes in one request; longer audio goes in
   consecutive 30-minute pieces on the same model, each given the last lines
-  and speaker names of the piece before. A 429 cools that key for that model
-  and the next key serves; a 5xx, a lost answer or no answer in time
+  and speaker names of the piece before. A 429 cools that key down for that
+  model; a 5xx, a lost answer or no answer in time
   (twice the audio length, 1 to 30 minutes) waits 10 s, doubling, and asks the
   same model again (6 tries per piece, and at most 4 min plus twice the audio length
   for the whole recording, all models together, so a short voice note gives up within minutes). Only when a model cannot finish
@@ -91,8 +91,8 @@ resolved paths.
   2 minutes before the end of a piece that still has sound, the tries used up) the whole
   audio restarts on the next model, so one output never mixes models or
   providers. The `.md` header names the model that wrote it.
-- Keys: `TRANSCRIBE_GEMINI_KEYS` or `GEMINI_API_KEY` (optional additional keys are used in order when one is rate-limited);
-  limits are tracked per key and model. The client stream-copies compatible
+- Keys: `TRANSCRIBE_GEMINI_KEYS` names the variables that hold them (default `GEMINI_API_KEY`); a request
+  uses one that is not cooling down. Limits are tracked per key and model. The client stream-copies compatible
   audio codecs (others go as lossless FLAC) and validates each answer.
 - `TRANSCRIBE_PROVIDERS` or `--provider` (which wins) sets the chain by hand:
   a comma list of `gemini`, `cloudflare`, `groq` and `local`, each at most
@@ -110,8 +110,8 @@ resolved paths.
   An optional `{language}` receives the language hint.
 - Groq: runs `whisper-large-v3-turbo` (or the `--model` named), cutting the
   audio to its upload limit. Set `TRANSCRIBE_GROQ_KEYS` to the environment
-  variable names in priority order or use `GROQ_API_KEY`. The client moves
-  to the next key when one is rate-limited (429) and persists per-key cooldowns in XDG state;
+  variable names in priority order or use `GROQ_API_KEY`. A request uses the
+  first key not cooling down; per-key cooldowns after a 429 are kept in XDG state;
   an upload is never replayed. `--lang` with one code is passed as the
   language; a comma list or no `--lang` leaves it to auto-detect.
 - `TRANSCRIBE_LANG` sets a language hint for runs without `--lang`; it
