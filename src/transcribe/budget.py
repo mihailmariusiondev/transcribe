@@ -103,13 +103,6 @@ def projection() -> tuple[dict, str]:
     return _read(), _today()
 
 
-def record(neurons: float) -> None:
-    def add(ledger: dict) -> None:
-        ledger["days"][_today()] = ledger["days"].get(_today(), 0.0) + neurons
-
-    _update(add)
-
-
 def summary(*, cap_usd: float, free: float) -> dict:
     ledger, day = projection()
     return {

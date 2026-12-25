@@ -516,19 +516,12 @@ def test_cloudflare_failure_falls_back_to_local(cf, capsys):
     assert "- **Provider**: local" in text and text.rstrip().endswith("hola local es") and len(cf.cf_calls) == 1
 
 
-def test_cap_zero_and_used_allowance_never_call_cloudflare(cf, capsys, monkeypatch):
-    monkeypatch.setenv("TRANSCRIBE_CF_MONTHLY_CAP_USD", "0")
-    cf.mod.budget.record(10_000)  # today's free allowance is gone
-    assert cf(str(cf.tone), "-l", "es", "--json") == 0
-    assert "- **Provider**: local" in body(envelope(capsys)) and cf.cf_calls == []
-
-
 def test_free_allowance_is_used_first_then_cap_decides(cf, capsys, monkeypatch):
     monkeypatch.setenv("TRANSCRIBE_CF_MONTHLY_CAP_USD", "0")
-    cf.mod.budget.record(9_990)  # 2 s of audio is 1.6 neurons: still inside the free 10,000
+    cf.mod.budget.adjust(cf.mod.budget.projection()[1], 9_990)  # 2 s of audio is 1.6 neurons: still inside the free 10,000
     assert cf(str(cf.tone), "-l", "es", "--json") == 0
     assert "- **Provider**: cloudflare" in body(envelope(capsys))
-    cf.mod.budget.record(100)  # now past the allowance: a cap of 0 refuses, a cap of 1 USD allows
+    cf.mod.budget.adjust(cf.mod.budget.projection()[1], 100)  # now past the allowance: a cap of 0 refuses, a cap of 1 USD allows
     assert cf(str(cf.tone), "-l", "es", "--json", "--force") == 0
     assert "- **Provider**: local" in body(envelope(capsys)) and len(cf.cf_calls) == 1
     monkeypatch.setenv("TRANSCRIBE_CF_MONTHLY_CAP_USD", "1")
@@ -579,9 +572,9 @@ def test_only_the_broad_cloudflare_api_token_sends_nothing_to_cloudflare(cf, cap
 def test_ledger_math(cf):
     b = cf.mod.budget
     assert b.allows(60, cap_usd=0, free=10_000)
-    b.record(9_990)
+    b.adjust(b.projection()[1], 9_990)
     assert not b.allows(60, cap_usd=0, free=10_000) and b.allows(60, cap_usd=1, free=10_000)
-    b.record(5_000)  # 4,990 paid neurons
+    b.adjust(b.projection()[1], 5_000)  # 4,990 paid neurons
     assert b.summary(cap_usd=1, free=10_000)["paid_usd_this_month"] == round(4_990 * b.USD_PER_NEURON, 4)
 
 
@@ -740,7 +733,6 @@ def test_all_keys_cooling_falls_to_cloudflare(multikey, capsys):
     multikey.seen.clear()  # both keys are cooling now: no Groq call at all, Cloudflare again
     assert multikey(str(multikey.tone), "--force", "--json") == 0
     assert multikey.seen == [] and len(multikey.cf_calls) == 2
-    capsys.readouterr()
 
 
 def test_base_key_stays_out_of_the_default_chain(multikey, monkeypatch, capsys):
@@ -1262,7 +1254,7 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def hold_lock(gem, digest, release=None):
+def hold_lock(gem, digest, release):
     """Hold the per-bytes lock on a second open file description, as another process would; ``release`` runs after 0.3 s, still holding it."""
     lock = gem.mod.CACHE_DIR / "locks" / f"{digest}.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
@@ -1271,8 +1263,7 @@ def hold_lock(gem, digest, release=None):
 
     def finish():
         time.sleep(0.3)
-        if release:
-            release()
+        release()
         held.close()
 
     thread = threading.Thread(target=finish)

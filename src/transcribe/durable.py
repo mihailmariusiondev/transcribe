@@ -142,7 +142,7 @@ def _open_lock_file(path: Path) -> int:
 
 
 @contextlib.contextmanager
-def _file_lock(lock_path: Path, *, blocking: bool) -> Iterator[bool]:
+def exclusive_file_lock(lock_path: Path, *, blocking: bool) -> Iterator[bool]:
     """Acquire one process-reentrant exclusive flock without symlink following."""
     path = lock_path.absolute()
     process = os.getpid()
@@ -194,10 +194,3 @@ def _file_lock(lock_path: Path, *, blocking: bool) -> Iterator[bool]:
                 del _HELD_LOCKS[path]
     finally:
         os.close(descriptor)
-
-
-@contextlib.contextmanager
-def exclusive_file_lock(lock_path: Path, *, blocking: bool) -> Iterator[bool]:
-    """Acquire one exclusive process-reentrant flock."""
-    with _file_lock(lock_path, blocking=blocking) as acquired:
-        yield acquired

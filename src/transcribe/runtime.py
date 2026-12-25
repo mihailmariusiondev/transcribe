@@ -6,12 +6,8 @@ from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING
 
 from transcribe.paths import setting
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
 
 
 SECRET_NAMES = ("GROQ_API_KEY", "CLOUDFLARE_WORKERS_AI_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "GEMINI_API_KEY")
@@ -93,9 +89,7 @@ def optional_text(name: str) -> str | None:
     return _value(name)
 
 
-def optional_decimal(
-    name: str, default: Decimal, minimum: Decimal | None = None, maximum: Decimal | None = None
-) -> Decimal:
+def optional_decimal(name: str, default: Decimal, minimum: Decimal | None = None) -> Decimal:
     raw = _value(name)
     try:
         value = default if raw is None else Decimal(raw)
@@ -104,11 +98,7 @@ def optional_decimal(
         raise _failure(
             msg, f"Environment variable is not a decimal: {name}", f"Set {name} to a finite decimal"
         ) from exc
-    if (
-        not value.is_finite()
-        or (minimum is not None and value < minimum)
-        or (maximum is not None and value > maximum)
-    ):
+    if not value.is_finite() or (minimum is not None and value < minimum):
         msg = "ENVIRONMENT_RANGE_INVALID"
         raise _failure(
             msg,
@@ -155,22 +145,7 @@ def _parse_secret_assignment(stripped: str, *, lineno: int, seen: set[str]) -> t
     return key, value
 
 
-def load_secrets_file(path: Path, *, names: tuple[str, ...], override: bool = False) -> None:
-    if not names or len(set(names)) != len(names):
-        msg = "ENVIRONMENT_NAMES_INVALID"
-        raise _failure(
-            msg,
-            "Secret names must be a non-empty unique tuple",
-            "Pass each registered secret name once",
-        )
-    unknown = [name for name in names if name not in _REGISTERED_NAMES and name not in (*groq_key_names(), *gemini_key_names())]
-    if unknown:
-        msg = "ENVIRONMENT_NAME_UNKNOWN"
-        raise _failure(
-            msg,
-            f"Unregistered environment variable: {unknown[0]}",
-            "Register the variable before loading it",
-        )
+def load_secrets_file(path: Path, *, names: tuple[str, ...]) -> None:
     if not path.exists():
         return
     parsed: dict[str, str] = {}
@@ -182,33 +157,9 @@ def load_secrets_file(path: Path, *, names: tuple[str, ...], override: bool = Fa
         parsed[key] = value
     for name in names:
         value = parsed.get(name, "")
-        if value and (override or not os.environ.get(name, "").strip()):
+        if value and not os.environ.get(name, "").strip():
             os.environ[name] = value
 
 
-def child_environment(
-    overrides: Mapping[str, str],
-    *,
-    allow_names: tuple[str, ...] = (),
-    drop_names: tuple[str, ...] = (),
-    drop_prefixes: tuple[str, ...] = (),
-) -> dict[str, str]:
-    for name in (*overrides, *allow_names, *drop_names):
-        # Child base names (HOME, LANG, ...) may be dropped even when unregistered;
-        # otherwise drop_names cannot alter half the environment this builder emits.
-        if name not in _REGISTERED_NAMES and name not in _CHILD_BASE_NAMES:
-            msg = "ENVIRONMENT_NAME_UNKNOWN"
-            raise _failure(
-                msg,
-                f"Unregistered child environment name: {name}",
-                "Register the child boundary before using it",
-            )
-    environment = {name: os.environ[name] for name in _CHILD_BASE_NAMES if name in os.environ}
-    for name in allow_names:
-        if name in os.environ:
-            environment[name] = os.environ[name]
-    for name in tuple(environment):
-        if name in drop_names or any(name.startswith(prefix) for prefix in drop_prefixes):
-            environment.pop(name)
-    environment.update(overrides)
-    return environment
+def child_environment() -> dict[str, str]:
+    return {name: os.environ[name] for name in _CHILD_BASE_NAMES if name in os.environ}

@@ -29,7 +29,6 @@ import threading
 import time
 import traceback
 from typing import TYPE_CHECKING, Annotated, Any
-import unicodedata
 import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo
@@ -237,9 +236,6 @@ def _get_groq_client(name: str) -> AsyncOpenAI:
 
 async def _prepare_groq_audio(file_path: str | Path) -> tuple[str, bytes, str]:
     file_path = Path(file_path)
-    if not file_path.exists():
-        message = f"Audio file not found: {file_path}"
-        raise FileNotFoundError(message)
     metadata = await asyncio.to_thread(file_path.stat)
     log.info("Transcribing audio: %s (%.1f KB)", file_path.name, metadata.st_size / 1024)
     return file_path.name, file_path.read_bytes(), "audio/flac"
@@ -763,7 +759,7 @@ async def _local_transcribe_audio(flac: Path, language: str | None, *, timestamp
         argv = [word for word in map(fill, shlex.split(template)) if word]
         async with _LocalGate.get():
             process = await asyncio.create_subprocess_exec(
-                *argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=child_environment({})
+                *argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=child_environment()
             )
             try:
                 _, stderr = await asyncio.wait_for(process.communicate(), timeout=2 * seconds + 120)
@@ -941,7 +937,7 @@ async def _run_ffmpeg(command: list[str], time_limit: int, label: str) -> tuple[
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=child_environment({}),
+        env=child_environment(),
     )
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=time_limit)
@@ -1155,9 +1151,8 @@ async def _run_chain(
     raise AssertionError("empty provider chain")  # _chain never returns one
 
 
-async def transcribe_path(path: str | Path, options: TranscribeOptions | None = None) -> tuple[str, str, str]:
+async def transcribe_path(path: str | Path, options: TranscribeOptions) -> tuple[str, str, str]:
     """Text, provider and model of the first chain member that succeeds; the last failure is raised."""
-    options = options or TranscribeOptions()
     made: list[Path] = []
     lock = asyncio.Lock()
 
@@ -2233,13 +2228,6 @@ def main() -> None:
 
 
 def _main() -> None:
-    if sys.argv[1:] == ["--self-check"]:
-        with tempfile.TemporaryDirectory() as raw:
-            _self_check(Path(raw))
-        sys.stdout.write(
-            "self-check ok: sparse_pdf=1 hybrid_pdf=1 vector_pdf=1 blank_pdf=1 partial_retry=1 recipe_refresh=1 force_current_survives=1 oversized_chunk=1 dry_run=1 legacy_marker=1 doctor_no_secrets=1 provider_errors=1 no_retries=1 no_abbrev=1\n"
-        )
-        return
     # Prefix paths named like diagnostic commands with ./ to process them as inputs.
     args = [a for a in sys.argv[1:] if a != "--json"]
     if args[:1] == ["doctor"]:
