@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `--provider groq` with no key set is exit 3 (auth), as the exit table says and as Gemini does; it was exit 1.
+- A control character in `--context`, a transcript or a PDF text no longer ends as `read-back mismatch after write` with the file written.
+- `--timestamps -o FILE.md` also writes the `.srt` of the cache copy, so a later run of the same audio is a cache hit instead of a second upload.
+- The `next_step` of exits 4 and 5 says "the provider" (the message names it) instead of always Groq, and covers an answer that was discarded.
 - The Cloudflare ledger keeps the neurons of an upload answered 403 or 429, which may have been billed (it gave them back, so the monthly cap could be passed); only the "free allowance used up" error still gives them back.
 - Ctrl+C or SIGTERM in a batch is exit 6 only when an unfinished file has an upload in doubt; with finished files alone it is exit 1, `write_happened: true`.
 - Exit 6 after a refused key (403) says to fix the key first, and its description no longer says "never retried": within a run Gemini asks again after a 5xx or a lost answer.

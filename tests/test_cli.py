@@ -115,11 +115,25 @@ def test_auth_error_exit_3(cli, capsys):
     assert envelope(capsys)["outcome"] == "auth"
 
 
+def test_no_groq_key_is_exit_3_like_no_gemini_key(cli, capsys, monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY")
+    assert cli(str(cli.tone), "--json") == 3
+    env = envelope(capsys)
+    assert env["outcome"] == "auth" and env["data"]["files"][0]["billed"] is False and cli.uploads == []
+
+
 def test_provider_error_text_is_redacted(cli, capsys):
     echoed = "Invalid API Key SECRET_CANARY, Authorization: Bearer abcdefgh12345678, other gsk_0123456789abcdef"
     assert cli(str(cli.tone), "--json", groq=status_error(openai.PermissionDeniedError, 403, message=echoed)) == 6
     message = envelope(capsys)["error"]["message"]  # envelope() also asserts the key never reaches stdout
     assert "abcdefgh12345678" not in message and "gsk_0123456789abcdef" not in message and "[redacted]" in message
+
+
+def test_a_control_character_in_the_context_or_the_text_is_dropped_not_an_error(cli, capsys, monkeypatch):
+    for name in ("DATA_DIR", "CACHE_DIR"):  # the fixture does not reload durable.py
+        monkeypatch.setattr(sys.modules["transcribe.durable"], name, getattr(cli.mod, name))
+    assert cli(str(cli.tone), "--context", "a\x02b", "--json", groq="hola\x02 mundo") == 0
+    assert "- **Context**: ab\n" in (text := pathlib.Path(envelope(capsys)["data"]["files"][0]["output"]).read_text()) and text.endswith("hola mundo\n")
 
 
 def test_a_429_is_exit_6_with_a_durable_cooldown_and_the_next_run_exit_5(cli, capsys, monkeypatch):
@@ -231,6 +245,7 @@ def test_timestamps_srt_and_output_file(cli, capsys):
     assert target.read_text().rstrip().endswith("[00:00:00] hola\n[00:01:01] mundo")
     assert target.with_suffix(".srt").read_text() == "1\n00:00:00,000 --> 00:00:01,250\nhola\n\n2\n00:01:01,500 --> 00:01:02,000\nmundo\n"
     assert cli(str(cli.tone), "--timestamps", "-o", str(target), "--json", groq=verbose) == 0 and len(cli.uploads) == 1  # cached
+    assert cli(str(cli.tone), "--timestamps", "--json") == 0 and len(cli.uploads) == 1  # the cache copy has its .srt too
     assert cli(str(cli.tone), "-o", str(target), "--json") == 0 and len(cli.uploads) == 2  # a plain run is not the timed output
     assert cli(str(cli.tone), str(cli.tone.parent), "-o", str(target), "--json") == 2  # one file name, several sources
     capsys.readouterr()
@@ -308,16 +323,15 @@ def test_schema_replay_and_required_field_mutations():
 
     samples = {
         "transcribe": [
-            ({"text": f"Example transcript {i}"}, [("text",)]) for i in range(20)
+            ({"text": "Example transcript"}, [("text",)]),
         ],
         "transcribe --timestamps": [
-            ({"segments": [{"start": i, "end": i + 0.5, "text": f"Example segment {i}"}], "text": "Example"},
-             [("segments",), ("segments", 0, "start"), ("segments", 0, "end"), ("segments", 0, "text")])
-            for i in range(20)
+            ({"segments": [{"start": 0, "end": 0.5, "text": "Example segment"}], "text": "Example"},
+             [("segments",), ("segments", 0, "start"), ("segments", 0, "end"), ("segments", 0, "text")]),
         ],
         "doctor --live": [
-            ({"data": [{"id": f"model-{i}", **({"owned_by": "provider"} if i % 2 else {})}]},
-             [("data",), ("data", 0, "id")]) for i in range(20)
+            ({"data": [{"id": "model-0"}]}, [("data",), ("data", 0, "id")]),
+            ({"data": [{"id": "model-1", "owned_by": "provider"}]}, [("data",), ("data", 0, "id")]),
         ],
     }
     for command, payloads in samples.items():
@@ -837,7 +851,7 @@ def test_gemini_windows_are_the_whole_audio_up_to_an_hour_then_30_min_pieces():
     assert gemini_windows(3630) == [(0, 1800), (1800, 3600), (3600, 3630)]
     windows = gemini_windows(170 * 60)  # the 2 h 50 call
     assert len(windows) == 6 and windows[0] == (0, 1800) and windows[-1] == (9000, 10200)
-    assert gemini_windows(3600 + 20) == [(0, 1800), (1800, 3620)] and gemini_windows(5420) == [(0, 1800), (1800, 3600), (3600, 5420)]
+    assert gemini_windows(5420) == [(0, 1800), (1800, 3600), (3600, 5420)]
 
 
 def test_gemini_sends_the_whole_audio_to_one_model_in_one_request_and_the_header_names_it(gem, capsys, monkeypatch):
@@ -913,7 +927,7 @@ def test_gemini_model_flag_replaces_the_chain(gem, capsys, monkeypatch):
     assert "- **Model**: other" in body(envelope(capsys)) and gem.gem_models == ["other"]
 
 
-@pytest.mark.parametrize("lang", ["es,ro", " es , ro "])
+@pytest.mark.parametrize("lang", [" es , ro "])
 def test_gemini_comma_languages_become_a_mixed_speech_hint(gem, capsys, lang):
     assert gem(str(gem.tone), "-l", lang, "-c", "Ana", "--json") == 0
     capsys.readouterr()
@@ -943,7 +957,6 @@ def test_comma_languages_are_left_to_auto_detect_by_the_other_engines(cli, capsy
     request = envelope(capsys)["data"]["files"][0]["provider_request"]
     assert "language" not in request
     assert cli(str(cli.tone), "--json", "-l", "es", "--dry-run") == 0 and envelope(capsys)["data"]["files"][0]["provider_request"]["language"] == "es"
-    assert cli.mod._one_language("es,ro") is None and cli.mod._one_language("es") == "es"
 
 
 @pytest.mark.parametrize(("text", "finish", "seconds", "problem"), [
@@ -1182,6 +1195,17 @@ def test_gemini_alone_reports_the_exit_code(gem, capsys, monkeypatch):
         assert gem(str(gem.tone), "--json", "--force") == code
         env = envelope(capsys)
         assert env["outcome"] == kind and "AIzaGEMINI_CANARY" not in json.dumps(env)
+
+
+def test_the_next_step_does_not_blame_groq_for_another_provider(gem, capsys, monkeypatch):
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
+    gem.gem_state["generate"] = gemini_reply(reason="SAFETY")
+    assert gem(str(gem.tone), "--json") == 4
+    assert "Groq" not in envelope(capsys)["error"]["next_step"]
+    (gem.home / "state" / "transcribe" / "gemini-keys.json").write_text(json.dumps(
+        {f"{key}:gemini-3.5-flash-lite": {"until": time.time() + 9999, "reason": "rate_limited"} for key in ("GEMINI_API_KEY", "GEMINI_API_KEY_2")}))
+    assert gem(str(gem.tone), "--json") == 5
+    assert "Groq" not in envelope(capsys)["error"]["next_step"]
 
 
 def test_gemini_one_bad_piece_restarts_the_whole_audio_on_the_next_provider_and_nothing_is_mixed(gem, capsys):

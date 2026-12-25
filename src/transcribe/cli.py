@@ -39,7 +39,7 @@ from rich.console import Console
 import typer
 
 from transcribe import budget, groq_keys, paths
-from transcribe.durable import atomic_text_write, exclusive_file_lock
+from transcribe.durable import _clean_current_source_markdown, atomic_text_write, exclusive_file_lock
 from transcribe.logging_config import setup_logging
 from transcribe.paths import CACHE_DIR, CONFIG_FILE, DATA_DIR, SECRETS_FILE
 from transcribe.response import violations
@@ -263,7 +263,7 @@ async def _groq_transcribe_audio(
         row = min((r for r in groq_keys.status() if r["present"]), key=lambda r: r["seconds_left"], default=None)
         if row is None:
             message = f"no Groq key is set: put the names of the keys in TRANSCRIBE_GROQ_KEYS ({', '.join(groq_key_names())})"
-            raise RuntimeError(message)
+            raise ProviderError(message, 3, "auth", billed=False)
         refused = row["reason"] == "refused"
         message = f"every Groq key is cooling ({row['reason']}), next in {row['seconds_left']} s; nothing sent"
         raise ProviderError(message, 3 if refused else 5, "auth" if refused else "rate_limited", billed=False)
@@ -1255,7 +1255,7 @@ def backup_existing(destination: Path) -> Path:
 
 
 def write_ledger_md_verified(destination: Path, meta: LedgerMeta, text: str) -> None:
-    content = render_ledger_md(meta, text)
+    content = _clean_current_source_markdown(destination, render_ledger_md(meta, text))  # what atomic_text_write puts on disk
     expected = hashlib.sha256(content.encode("utf-8")).hexdigest()
     atomic_text_write(destination, content)
     actual = hashlib.sha256(destination.read_bytes()).hexdigest()
@@ -1443,12 +1443,16 @@ def _external_text(src: Path, digest: str, opts: TranscribeOptions) -> str | Non
     return None
 
 
-def _write_output(dest: Path, meta: LedgerMeta, text: str, opts: TranscribeOptions) -> None:
-    """Write the ledger, keeping any previous file as .prevN; a named output also gets its cache entry."""
+def _write_output(dest: Path, meta: LedgerMeta, text: str, opts: TranscribeOptions, subtitles: str | None = None) -> None:
+    """Write the ledger and its .srt, keeping any previous file as .prevN; a named output also gets its cache entry."""
     targets = [dest]
     if opts.output_name and (cached := DATA_DIR / f"{meta.output}.md").resolve() != dest.resolve():
         targets.append(cached)  # a file the user named is invisible to the hash lookup
     for path in targets:
+        if subtitles is not None:
+            if path.with_suffix(".srt").exists():
+                backup_existing(path.with_suffix(".srt"))
+            atomic_text_write(path.with_suffix(".srt"), subtitles)
         if path.exists():
             log.info("--force: previous output retained at %s", backup_existing(path))
         write_ledger_md_verified(path, meta, text)
@@ -1667,13 +1671,9 @@ async def _transcribe_file(
                     duration_s=round(time.monotonic() - run["t0"], 1),
                     attempts=len(run["attempts"]),
                 )
-                if subtitles is not None:
-                    if dest.with_suffix(".srt").exists():
-                        await asyncio.to_thread(backup_existing, dest.with_suffix(".srt"))
-                    await asyncio.to_thread(atomic_text_write, dest.with_suffix(".srt"), subtitles)
                 if not opts.output_name:  # a file the user named sits among files that are not ours
                     await asyncio.to_thread(_report_related_outputs, out_dir, src, digest, dest)
-                await asyncio.to_thread(_write_output, dest, meta, text, opts)
+                await asyncio.to_thread(_write_output, dest, meta, text, opts, subtitles)
                 return _Result(src, _OK if complete else _ERROR, str(dest))
     except ProviderError as exc:
         log.error("transcribe failed: %s: %s", src, exc)  # noqa: TRY400 -- the message is the whole story
@@ -2175,10 +2175,10 @@ def transcribe(
             + "; ".join(f"{r.path.name}: {'incomplete output written, review required' if r.detail.endswith('.md') else r.detail}" for r in errors),
             {1: "Fix the cause and rerun the same command; finished outputs are skipped, never redone.",
              3: "Wait for any cool-down shown by `transcribe doctor --json`, then fix the refused key (`groq_keys` there) and check it with `transcribe doctor --live --json`.",
-             4: "Groq was unreachable and nothing was sent: rerun the same command later." if unsent
-             else "Report the changed field. Groq accepted the upload and may have billed it; do not replay automatically." if drifted
-             else "Groq rejected the upload. Correct the request before retrying.",
-             5: "Groq blocked the request: wait for the cool-down (`transcribe doctor --json`), then rerun the same command.",
+             4: "The provider was unreachable and nothing was sent: rerun the same command later." if unsent
+             else "Report the changed field. The provider accepted the upload and may have billed it; do not replay automatically." if drifted
+             else "The provider rejected the upload or its answer was discarded: the message says which and why. Correct that before retrying.",
+             5: "The provider blocked the request: wait for the cool-down (`transcribe doctor --json`), then rerun the same command.",
              6: _MAYBE_BILLED + (_FIX_KEY if any(re.search("refused the (key|token)|all refused", r.detail) for r in errors) else "")}[code],
             retryable=code == 1 or unsent,
             written=bool(ok) or any(r.billed is True or r.detail.endswith(".md") for r in errors),
