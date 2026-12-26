@@ -881,18 +881,20 @@ def test_gemini_piece_too_big_for_one_request_is_halved_on_the_same_model(gem, c
 def test_gemini_requests_of_one_key_are_spaced_4_s(gem, capsys, monkeypatch):
     gem.two_pieces()
     monkeypatch.setenv("TRANSCRIBE_GEMINI_KEYS", "GEMINI_API_KEY")
+    monkeypatch.setattr(gem.mod, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: 100.0}))  # a stopped clock: the gap is exact on a busy machine too
     assert gem(str(gem.long), "--json") == 0
     capsys.readouterr()
-    assert [k for k, _ in gem.gem_calls] == [KEY1, KEY1] and any(3.5 < s <= 4 for s in gem.gem_sleeps)
+    assert [k for k, _ in gem.gem_calls] == [KEY1, KEY1] and gem.gem_sleeps == [0, 4]
 
 
 def test_gemini_requests_are_spaced_by_the_rpm_of_their_model(gem, capsys, monkeypatch):
     gem.two_pieces()
     monkeypatch.setenv("TRANSCRIBE_GEMINI_KEYS", "GEMINI_API_KEY")
     monkeypatch.setenv("TRANSCRIBE_GEMINI_MODELS", "big:5,small:15")
+    monkeypatch.setattr(gem.mod, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: 100.0}))  # a stopped clock: the gap is exact on a busy machine too
     assert gem(str(gem.long), "--json") == 0
     capsys.readouterr()
-    assert gem.gem_models == ["big", "big"] and any(11.5 < s <= 12 for s in gem.gem_sleeps)  # 5 a minute: 12 s apart
+    assert gem.gem_models == ["big", "big"] and gem.gem_sleeps == [0, 12]  # 5 a minute: 12 s apart
 
 
 DAILY = (429, {}, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "q", "details": [{"violations": [{"quotaId": "RequestsPerDay"}]}]}})
