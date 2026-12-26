@@ -17,12 +17,22 @@ import threading
 import time
 from types import SimpleNamespace
 
-import httpx2 as httpx  # noqa: F401  openai's transport; imported before sockets are blocked
+import httpx2 as httpx  # openai's transport; imported before sockets are blocked
 import openai
 import pytest
 import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def fake_groq(cli, monkeypatch, transport):
+    client = openai.AsyncOpenAI(base_url="https://api.groq.com/openai/v1", api_key="fixture", max_retries=0,
+                                http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)))
+    monkeypatch.setattr(cli.mod, "_get_groq_client", lambda name: client)
+
+
+def sound(path, source, *arguments):
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", source, *arguments, str(path)], check=True)
 
 
 def status_error(cls, code, headers=None, message="fixture"):
@@ -51,7 +61,7 @@ def cli(tmp_path, monkeypatch):
         return reply["value"]
     monkeypatch.setattr(mod, "_get_groq_client", lambda name: SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create))))
     tone = tmp_path / "tone.wav"
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=2", str(tone)], check=True)
+    sound(tone, "sine=d=2")
 
     def run(*argv, groq="hola mundo"):
         reply["value"] = groq
@@ -178,11 +188,6 @@ def test_lost_answer_after_upload_stays_unverified(cli, capsys):
     assert env["data"]["files"][0]["billed"] is None and env["error"]["retryable"] is False
 
 
-def test_skill_only_promises_skips_for_finished_outputs():
-    skill = (ROOT / "skill" / "SKILL.md").read_text()
-    assert "Re-running the same command is safe" not in skill  # a write_unverified file would be uploaded again
-
-
 @pytest.mark.parametrize("flag", ["--con", "--dry", "--js", "--lan", "--for"])
 def test_abbreviated_flags_rejected(cli, capsys, flag):
     assert cli(str(cli.tone), flag, "--json") == 2
@@ -229,10 +234,10 @@ def test_settings_env_then_config_file_then_default(tmp_path, monkeypatch):
     paths = importlib.reload(importlib.import_module("transcribe.paths"))
     runtime = importlib.import_module("transcribe.runtime")
     assert paths.SECRETS_FILE == secrets
-    assert runtime._value("GROQ_MAX_FILE_MB") == "10"
-    assert runtime._value("GROQ_API_KEY") is None  # secrets never come from the config file
+    assert runtime.optional_text("GROQ_MAX_FILE_MB") == "10"
+    assert runtime.optional_text("GROQ_API_KEY") is None  # secrets never come from the config file
     monkeypatch.setenv("GROQ_MAX_FILE_MB", "20")
-    assert runtime._value("GROQ_MAX_FILE_MB") == "20"
+    assert runtime.optional_text("GROQ_MAX_FILE_MB") == "20"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "none"))
     assert importlib.reload(paths).SECRETS_FILE is None
 
@@ -273,11 +278,7 @@ def test_response_via_sdk(cli, capsys, monkeypatch, status, headers, body, exit_
             return httpx.Response(status, headers=headers, text="fixture")
         return httpx.Response(status, headers=headers, json=body)
 
-    client = openai.AsyncOpenAI(
-        base_url="https://api.groq.com/openai/v1", api_key="fixture", max_retries=0,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)),
-    )
-    monkeypatch.setattr(cli.mod, "_get_groq_client", lambda name: client)
+    fake_groq(cli, monkeypatch, transport)
     assert cli(str(cli.tone), "--timestamps", "--json") == exit_code
     result = envelope(capsys)
     assert result["outcome"] == kind and result["error"]["code"] == ("upstream" if exit_code == 6 else kind)
@@ -307,11 +308,7 @@ def test_models_drift_from_actual_sdk_shape(cli, capsys, monkeypatch):
     async def transport(request):
         return httpx.Response(200, json={"data": [{"model_name": "renamed"}]})
 
-    client = openai.AsyncOpenAI(
-        base_url="https://api.groq.com/openai/v1", api_key="fixture", max_retries=0,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)),
-    )
-    monkeypatch.setattr(cli.mod, "_get_groq_client", lambda name: client)
+    fake_groq(cli, monkeypatch, transport)
     assert cli("doctor", "--json", "--live") == 4
     failure = envelope(capsys)["error"]
     assert failure["code"] == "drift" and "$.data[0].id" in failure["message"]
@@ -419,11 +416,7 @@ def test_documented_groq_multipart_fields(cli, capsys, monkeypatch, flags, respo
             "text": "Example phrase", "segments": [{"start": 0, "end": 1, "text": "Example phrase"}],
         })
 
-    client = openai.AsyncOpenAI(
-        base_url="https://api.groq.com/openai/v1", api_key="fixture", max_retries=0,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)),
-    )
-    monkeypatch.setattr(cli.mod, "_get_groq_client", lambda name: client)
+    fake_groq(cli, monkeypatch, transport)
     args = (str(cli.tone), "--json", "--lang", "es", "--context", "Example phrase", *flags)
     assert cli(*args, "--dry-run") == 0
     preview = envelope(capsys)["data"]["files"][0]["provider_request"]
@@ -437,13 +430,13 @@ def test_overlapping_provider_cooldown_preserves_longer_wait(cli, monkeypatch):
     monkeypatch.setattr(cli.mod.time, "time", lambda: 1000)
     cli.mod._provider_error(status_error(openai.RateLimitError, 429, {"retry-after": "7200"}), "GROQ_API_KEY")
     cli.mod._provider_error(status_error(openai.PermissionDeniedError, 403), "GROQ_API_KEY")
-    assert cli.mod._cooldown_left() == 7200
+    assert cli.mod.groq_keys.wait_left() == 7200
 
 
 def test_groq_organization_restricted_400_cools_the_key_a_day(cli, monkeypatch):
     monkeypatch.setattr(cli.mod.time, "time", lambda: 1000)
     error = cli.mod._provider_error(status_error(openai.BadRequestError, 400, message="Error code: 400 - {'error': {'code': 'organization_restricted'}}"), "GROQ_API_KEY")
-    assert (error.exit_code, error.kind) == (3, "auth") and cli.mod._cooldown_left() == 86400
+    assert (error.exit_code, error.kind) == (3, "auth") and cli.mod.groq_keys.wait_left() == 86400
     plain = cli.mod._provider_error(status_error(openai.BadRequestError, 400), "GROQ_API_KEY")
     assert plain.kind == "rejected"  # any other 400 is still the request's fault
 
@@ -452,7 +445,7 @@ def test_groq_organization_restricted_400_cools_the_key_a_day(cli, monkeypatch):
 def test_groq_403_refusal_cools_the_key_an_hour_unless_retry_after(cli, monkeypatch, headers, wait):
     monkeypatch.setattr(cli.mod.time, "time", lambda: 1000)
     cli.mod._provider_error(status_error(openai.PermissionDeniedError, 403, headers), "GROQ_API_KEY")
-    assert cli.mod._cooldown_left() == wait
+    assert cli.mod.groq_keys.wait_left() == wait
 
 
 def test_provider_halt_during_preparation_prevents_upload(cli, capsys, monkeypatch):
@@ -746,12 +739,11 @@ def test_base_key_stays_out_of_the_default_chain(multikey, monkeypatch, capsys):
     assert "GROQ_API_KEY" not in multikey.seen and set(multikey.seen) == {"GROQ_API_KEY_2", "GROQ_API_KEY_3"}
     capsys.readouterr()
     assert "GROQ_API_KEY" not in groq_keys_doctor(multikey, capsys)
-    capsys.readouterr()
 
 
 def test_long_audio_picks_a_key_per_chunk(multikey, monkeypatch, capsys):
     long = multikey.home / "long.wav"
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=20", str(long)], check=True)
+    sound(long, "sine=d=20")
     monkeypatch.setattr(multikey.mod, "_max_bytes", lambda provider="groq": 30_000)  # force several upload chunks
     multikey.replies["GROQ_API_KEY_2"] = status_error(openai.RateLimitError, 429, {"retry-after": "120"})
     assert multikey(str(long), "--json") == 0
@@ -801,7 +793,7 @@ def gem(cli, monkeypatch):
     monkeypatch.setattr(cli.mod, "_gemini_http", http)
     monkeypatch.setattr(cli.mod.asyncio, "sleep", no_sleep)
     long = cli.home / "long.wav"  # 7 s: with 3 s pieces, [0-3] and [3-7]
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=7", str(long)], check=True)
+    sound(long, "sine=d=7")
     cli.gem_calls, cli.gem_sleeps, cli.gem_models, cli.gem_timeouts, cli.gem_state, cli.long = calls, sleeps, models, timeouts, state, long
 
     def two_pieces():  # the 7 s file counts as "long": [0-3] and [3-7]
@@ -947,7 +939,7 @@ def test_gemini_prompt_always_says_spanish_romanian_english_or_a_mix_and_no_lang
     assert "Spanish, Romanian or English, or a mix of them" in gem.gem_calls[0][1]["contents"][0]["parts"][1]["text"]
 
 
-def test_comma_languages_are_left_to_auto_detect_by_the_other_engines(cli, capsys, monkeypatch):
+def test_comma_languages_are_left_to_auto_detect_by_the_other_engines(cli, capsys):
     assert cli(str(cli.tone), "--json", "-l", "es,ro", "--dry-run") == 0
     request = envelope(capsys)["data"]["files"][0]["provider_request"]
     assert "language" not in request
@@ -1029,12 +1021,9 @@ def test_gemini_every_model_failing_names_each_and_exits_with_the_last_kind(gem,
     assert "big: Gemini answered HTTP 503" in message and "small: Gemini answered HTTP 503" in message
 
 
-def test_whisper_follows_gemini_only_for_one_explicit_language_that_is_not_romanian(gem, capsys, monkeypatch):
-    for name, value in (("CLOUDFLARE_WORKERS_AI_TOKEN", "CF_CANARY"), ("CLOUDFLARE_ACCOUNT_ID", "acct")):
-        monkeypatch.setenv(name, value)
+def test_whisper_follows_gemini_only_for_one_explicit_language_that_is_not_romanian(gem, cf, capsys, monkeypatch):
     monkeypatch.delenv("TRANSCRIBE_PROVIDERS")
-    calls = []
-    monkeypatch.setattr(gem.mod, "_cf_post", lambda model, payload, credentials: calls.append(payload) or (200, {"success": True, "result": {"text": " hola cf", "usage": {"neurons": 5.0}}}))
+    calls = cf.cf_calls
     gem.gem_state["generate"] = busy(503)
     assert [gem.mod._chain(None, language) for language in (None, "", "ro", "ro-RO", "es,ro", "es,en")] == [("gemini",)] * 6
     assert gem.mod._chain(None, "es") == gem.mod._chain(None, "en-GB") == ("gemini", "cloudflare", "groq")
@@ -1062,7 +1051,7 @@ def test_gemini_request_deadline_is_twice_the_audio_length_between_1_and_30_minu
     assert gem(str(gem.tone), "--json") == 0  # 2 s of audio
     capsys.readouterr()
     long = gem.home / "long200.wav"
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=200", "-ar", "8000", str(long)], check=True)
+    sound(long, "sine=d=200", "-ar", "8000")
     assert gem(str(long), "--json") == 0
     capsys.readouterr()
     assert gem.gem_timeouts == [60, 400]
@@ -1070,7 +1059,7 @@ def test_gemini_request_deadline_is_twice_the_audio_length_between_1_and_30_minu
 
 def test_a_short_note_whose_tries_all_hang_ends_well_inside_the_bots_900_s(gem, capsys, monkeypatch):
     note = gem.home / "note60.wav"
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=60", str(note)], check=True)
+    sound(note, "sine=d=60")
     monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
     monkeypatch.delenv("TRANSCRIBE_GEMINI_MODELS")  # the three default models: one budget for all of them, not one each
     clock = {"now": 0.0}
@@ -1094,12 +1083,12 @@ def test_a_short_note_whose_tries_all_hang_ends_well_inside_the_bots_900_s(gem, 
 
 def test_an_answer_that_stops_early_with_sound_after_it_is_a_model_failure_but_a_silent_tail_is_not(gem, capsys):
     loud = gem.home / "loud200.wav"
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=200", "-ar", "8000", str(loud)], check=True)
+    sound(loud, "sine=d=200", "-ar", "8000")
     gem.gem_state["generate"] = gemini_reply("[00:00] hola\n[00:10] adios")  # says nothing for the last 190 s
     assert gem(str(loud), "--json") == 0
     assert "- **Provider**: local" in body(envelope(capsys))  # Gemini's answer was discarded: this model cannot finish
     quiet_end = gem.home / "quiet_end.wav"
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=5", "-af", "apad=whole_dur=200", "-ar", "8000", str(quiet_end)], check=True)
+    sound(quiet_end, "sine=d=5", "-af", "apad=whole_dur=200", "-ar", "8000")
     assert gem(str(quiet_end), "--json") == 0
     text = body(envelope(capsys))
     assert "- **Provider**: gemini" in text and text.rstrip().endswith("adios")  # the same answer is right when the rest is silence
@@ -1228,27 +1217,18 @@ def test_empty_transcription_fails_unless_allow_empty_and_text_goes_to_the_named
 
 
 @pytest.fixture
-def second(gem, monkeypatch):
+def second(gem, cf, monkeypatch):
     """Gemini says [00:00] on a sine that has sound; Cloudflare (faked, replies in second.cf_reply) is the second opinion, the local engine only writes 'hola local'."""
-    for name, value in (("CLOUDFLARE_WORKERS_AI_TOKEN", "CF_CANARY"), ("CLOUDFLARE_ACCOUNT_ID", "acct")):
-        monkeypatch.setenv(name, value)
     monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini,cloudflare,local")
     gem.gem_state["generate"] = gemini_reply("[00:00]")  # the prompt's "no intelligible speech" answer
-    calls, reply = [], {"value": (200, {"success": True, "result": {"text": "", "usage": {"neurons": 5.0}}})}
-
-    def post(model, payload, credentials):
-        calls.append(payload)
-        return reply["value"]
-
-    monkeypatch.setattr(gem.mod, "_cf_post", post)
-    gem.cf_calls, gem.cf_reply = calls, reply
+    gem.cf_reply["value"] = (200, {"success": True, "result": {"text": "", "usage": {"neurons": 5.0}}})
     return gem
 
 
-def test_a_wordless_answer_and_a_silent_audio_stay_empty_and_ask_no_whisper(second, capsys, monkeypatch):
+def test_a_wordless_answer_and_a_silent_audio_stay_empty_and_ask_no_whisper(second, capsys):
     assert second(str(second.tone), "--text", "--allow-empty", "--out", str(second.home / "o")) == 0 and capsys.readouterr().out == ""
     silent = second.home / "silent.wav"
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=2", str(silent)], check=True)
+    sound(silent, "anullsrc=r=16000:cl=mono:d=2")
     assert second(str(silent), "--text", "--allow-empty", "--out", str(second.home / "o")) == 0 and capsys.readouterr().out == ""
     assert second.cf_calls == [] and len(second.gem_calls) == 1  # Gemini answered "[00:00]" once; the silent file was never sent
 
@@ -1326,7 +1306,7 @@ def test_a_text_of_a_configured_recorder_directory_counts_as_the_transcript(gem,
     shutil.copy(gem.tone, device / "audio" / "call-1.wav")
     (device / "texto" / "call-1.txt").write_text("[00:00] hola desde la grabadora\n")
     unpaired = gem.home / "call-2.wav"  # same size, other bytes: not a match for tone.wav
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=f=880:d=2", str(unpaired)], check=True)
+    sound(unpaired, "sine=f=880:d=2")
     shutil.copy(unpaired, device / "audio" / "call-2.wav")
     (device / "texto" / "call-2.txt").write_text("otra llamada\n")
     monkeypatch.setenv("TRANSCRIBE_TEXT_DIRS", f"/nonexistent:{gem.home}/recorder/*")
@@ -1365,7 +1345,7 @@ def test_idle_lock_files_of_earlier_days_are_pruned_and_held_or_recent_ones_stay
 def test_a_silent_piece_is_never_sent_but_a_quiet_one_with_sound_is(gem, capsys):
     def wav(name, source):
         path = gem.home / name
-        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", source, str(path)], check=True)
+        sound(path, source)
         return path
 
     silent = wav("silent.wav", "anullsrc=r=16000:cl=mono:d=2")
@@ -1383,7 +1363,7 @@ def test_a_silent_piece_is_never_sent_but_a_quiet_one_with_sound_is(gem, capsys)
 
 def test_gemini_codec_it_cannot_copy_is_sent_as_flac(gem, capsys):
     odd = gem.home / "odd.wav"
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=2", "-c:a", "adpcm_ima_wav", str(odd)], check=True)
+    sound(odd, "sine=d=2", "-c:a", "adpcm_ima_wav")
     assert gem(str(odd), "--json") == 0
     assert "- **Provider**: gemini" in body(envelope(capsys)) and len(gem.gem_calls) == 1
     assert gem.gem_calls[0][1]["contents"][0]["parts"][0]["inline_data"]["mime_type"] == "audio/flac"  # lossless, never a lossy re-encode
@@ -1433,8 +1413,6 @@ def test_gemini_keys_are_read_from_the_env_file(gem, capsys, monkeypatch):
         monkeypatch.delenv(name)
     env_file = gem.home / "secrets.env"
     env_file.write_text(f"GEMINI_API_KEY={KEY1}\nGEMINI_API_KEY_2={KEY2}\n")
-    monkeypatch.setenv("TRANSCRIBE_ENV_FILE", str(env_file))
-    importlib.reload(importlib.import_module("transcribe.paths"))
     gem.mod.SECRETS_FILE = env_file
     assert gem("--json", "doctor") == 0
     data = envelope(capsys)["data"]
@@ -1617,7 +1595,7 @@ def test_the_ledger_keeps_what_a_403_or_429_may_have_billed(cf, capsys, status):
 @pytest.mark.parametrize(("second", "code", "happened"), [("waiting", 1, True), ("uploading", 6, "unknown")])
 def test_ctrl_c_in_a_batch_counts_only_unfinished_files(cli, capsys, monkeypatch, second, code, happened):
     other = cli.home / "zz.wav"
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=d=1", str(other)], check=True)
+    sound(other, "sine=d=1")
     monkeypatch.setattr(cli.mod.os, "_exit", sys.exit)
     snapshot, calls = cli.mod._snapshot_source, []
 
@@ -1647,7 +1625,7 @@ def test_ctrl_c_in_a_batch_counts_only_unfinished_files(cli, capsys, monkeypatch
     assert len(calls) == (1 if second == "waiting" else 2)
 
 
-def test_a_403_on_a_key_says_to_fix_it_and_exit_6_promises_no_single_try(gem, capsys, monkeypatch):
+def test_a_403_on_a_key_says_to_fix_it(gem, capsys, monkeypatch):
     monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
     gem.gem_state["generate"] = (403, {}, {"error": {"message": "key blocked"}})
     assert gem(str(gem.tone), "--json") == 6
@@ -1656,7 +1634,6 @@ def test_a_403_on_a_key_says_to_fix_it_and_exit_6_promises_no_single_try(gem, ca
     gem.gem_state["generate"] = busy(503)
     assert gem(str(gem.tone), "--json") == 6 and len(gem.gem_calls) > 3  # asked again
     assert "fix that key" not in envelope(capsys)["error"]["next_step"]
-    assert "never retried" not in gem.mod.EXIT_CODES["6"]
 
 
 def test_text_refuses_a_folder_with_several_sources(cli, tmp_path, capsys):

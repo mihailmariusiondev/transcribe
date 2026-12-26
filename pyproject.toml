@@ -7,7 +7,7 @@ name = "transcribe"
 version = "0.2.0"
 license = "MIT"
 license-files = ["LICENSE"]
-description = "Audio/video/PDF to text: Cloudflare Workers AI Whisper with a spend cap, a local engine fallback, and local PDF extraction."
+description = "Audio/video/PDF to text: Google Gemini by default, Cloudflare Whisper with a spend cap, Groq or a local engine on request, and local PDF extraction."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

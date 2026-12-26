@@ -76,7 +76,7 @@ def _clean_current_source_markdown(path: Path, content: str) -> str:
     return content.translate(SOURCE_CONTROL_TRANSLATION)
 
 
-def atomic_text_write(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+def atomic_text_write(path: Path, content: str) -> None:
     """Write text through a flushed temporary file and durable rename."""
     content = _clean_current_source_markdown(path, content)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -85,7 +85,7 @@ def atomic_text_write(path: Path, content: str, *, encoding: str = "utf-8") -> N
     )
     temporary = Path(temporary_name)
     try:
-        with os.fdopen(descriptor, "w", encoding=encoding) as stream:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())

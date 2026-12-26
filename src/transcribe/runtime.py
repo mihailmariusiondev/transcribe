@@ -30,20 +30,16 @@ _REGISTERED_NAMES = frozenset(
 
 _KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CHILD_BASE_NAMES = ("HOME", "LANG", "LC_ALL", "PATH", "SHELL", "TERM", "TMPDIR", "TZ")
-_ASSIGNMENT = "="
-_ESCAPE = "\\"
-_INTERPOLATION = "$"
 
 
 def _failure(code: str, message: str, recovery: str) -> RuntimeError:
     return RuntimeError(f"{code}: {message}; recovery: {recovery}")
 
 
-def _value(name: str) -> str | None:
+def optional_text(name: str) -> str | None:
     if name not in _REGISTERED_NAMES:
-        msg = "ENVIRONMENT_NAME_UNKNOWN"
         raise _failure(
-            msg,
+            "ENVIRONMENT_NAME_UNKNOWN",
             f"Unregistered environment variable: {name}",
             "Register the variable with its consumer and parser",
         )
@@ -85,23 +81,17 @@ def gemini_models(only: str | None = None) -> dict[str, int]:
     return {only: chain.get(only, _GEMINI_DEFAULT_RPM)} if only else chain
 
 
-def optional_text(name: str) -> str | None:
-    return _value(name)
-
-
 def optional_decimal(name: str, default: Decimal, minimum: Decimal | None = None) -> Decimal:
-    raw = _value(name)
+    raw = optional_text(name)
     try:
         value = default if raw is None else Decimal(raw)
     except InvalidOperation as exc:
-        msg = "ENVIRONMENT_DECIMAL_INVALID"
         raise _failure(
-            msg, f"Environment variable is not a decimal: {name}", f"Set {name} to a finite decimal"
+            "ENVIRONMENT_DECIMAL_INVALID", f"Environment variable is not a decimal: {name}", f"Set {name} to a finite decimal"
         ) from exc
     if not value.is_finite() or (minimum is not None and value < minimum):
-        msg = "ENVIRONMENT_RANGE_INVALID"
         raise _failure(
-            msg,
+            "ENVIRONMENT_RANGE_INVALID",
             f"Environment variable is outside its allowed range: {name}",
             f"Set {name} within the registered range",
         )
@@ -119,10 +109,10 @@ def _unquote_secret(value: str) -> tuple[str, str | None]:
 
 
 def _parse_secret_assignment(stripped: str, *, lineno: int, seen: set[str]) -> tuple[str, str]:
-    key = stripped.split(_ASSIGNMENT, 1)[0].strip() if _ASSIGNMENT in stripped else "<unknown>"
+    key = stripped.split("=", 1)[0].strip() if "=" in stripped else ""
     if stripped.startswith("export "):
         reason = "export is not supported"
-    elif _ASSIGNMENT not in stripped:
+    elif "=" not in stripped:
         reason = "assignment separator is missing"
     elif not _KEY_PATTERN.fullmatch(key):
         reason = "invalid key"
@@ -130,15 +120,14 @@ def _parse_secret_assignment(stripped: str, *, lineno: int, seen: set[str]) -> t
         reason = "duplicate key"
     else:
         reason = None
-    value = stripped.split(_ASSIGNMENT, 1)[1].strip() if _ASSIGNMENT in stripped else ""
-    if reason is None and (_ESCAPE in value or _INTERPOLATION in value):
+    value = stripped.split("=", 1)[1].strip() if "=" in stripped else ""
+    if reason is None and ("\\" in value or "$" in value):
         reason = "escapes and interpolation are not supported"
     if reason is None:
         value, reason = _unquote_secret(value)
     if reason is not None:
-        code = "SECRETS_FILE_INVALID"
         raise _failure(
-            code,
+            "SECRETS_FILE_INVALID",
             f"Invalid secrets file assignment at line {lineno}: {reason}",
             "Fix the physical assignment",
         )

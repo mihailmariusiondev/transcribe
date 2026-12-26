@@ -15,6 +15,7 @@ import glob
 import hashlib
 from http.client import HTTPException
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -39,7 +40,6 @@ import typer
 
 from transcribe import budget, groq_keys, paths
 from transcribe.durable import _clean_current_source_markdown, atomic_text_write, exclusive_file_lock
-from transcribe.logging_config import setup_logging
 from transcribe.paths import CACHE_DIR, CONFIG_FILE, DATA_DIR, SECRETS_FILE
 from transcribe.response import violations
 from transcribe.runtime import (
@@ -58,7 +58,13 @@ if TYPE_CHECKING:
 
     from openai import AsyncOpenAI
 
-log = setup_logging("transcribe")
+log = logging.getLogger("transcribe")
+log.setLevel(logging.INFO)
+log.propagate = False
+if not log.handlers:  # the tests reload this module
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s[%(process)d] - %(message)s"))
+    log.addHandler(_handler)
 out = Console()
 err = Console(stderr=True)
 
@@ -187,7 +193,7 @@ _ERROR = "error"
 
 app = typer.Typer(
     name="transcribe",
-    help="Audio/video/PDF → text (Cloudflare Workers AI, local engine fallback; local PDF extraction).",
+    help="Audio/video/PDF → text (Google Gemini by default; Cloudflare, Groq or a local engine on request; local PDF extraction).",
     context_settings={"help_option_names": ["-h", "--help"]},
     add_completion=False,
     rich_markup_mode="rich",
@@ -224,7 +230,6 @@ def _get_groq_client(name: str) -> AsyncOpenAI:
     from openai import AsyncOpenAI  # noqa: PLC0415 - construct only when Groq is used
 
     if name not in _groq_clients:
-        _load_secrets()
         _groq_clients[name] = AsyncOpenAI(
             base_url=_GROQ_API_ROOT,
             api_key=os.environ[name].strip(),
@@ -470,18 +475,23 @@ async def _gemini_codec(source: Path) -> tuple[str, str]:
     return _GEMINI_AUDIO[codec]
 
 
-async def _cut_copy(source: Path, start: float, end: float, suffix: str) -> Path:
-    """One piece of the first audio stream, stream-copied (no gain, filter, resample or re-encode)."""
-    descriptor, temporary = tempfile.mkstemp(suffix=suffix, prefix="piece_")
+async def _ffmpeg_file(arguments: list[str], suffix: str, prefix: str, time_limit: float, label: str) -> Path:
+    """What ffmpeg makes of ``arguments``, in a temporary file that is gone when it fails."""
+    descriptor, temporary = tempfile.mkstemp(suffix=suffix, prefix=prefix)
     os.close(descriptor)
     output = Path(temporary)
-    command = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", str(source), "-t", f"{end - start:.3f}", "-map", "0:a:0", "-vn", "-c:a", "copy", str(output)]
     try:
-        await _run_ffmpeg(command, time_limit=300, label="piece cut")
+        await _run_ffmpeg(["ffmpeg", "-y", *arguments, str(output)], time_limit=time_limit, label=label)
     except BaseException:
         await asyncio.to_thread(output.unlink, missing_ok=True)
         raise
     return output
+
+
+async def _cut_copy(source: Path, start: float, end: float, suffix: str) -> Path:
+    """One piece of the first audio stream, stream-copied (no gain, filter, resample or re-encode)."""
+    arguments = ["-ss", f"{start:.3f}", "-i", str(source), "-t", f"{end - start:.3f}", "-map", "0:a:0", "-vn", "-c:a", "copy"]
+    return await _ffmpeg_file(arguments, suffix, "piece_", 300, "piece cut")
 
 
 async def _gemini_slot(models: dict[str, int]) -> tuple[str, str]:
@@ -632,16 +642,7 @@ async def _gemini_run(source: Path, get_flac: Callable[[], Awaitable[Path]], opt
     raise last
 
 
-class _LocalGate:
-    """One local engine at a time per run: each instance holds a model of about 1.4 GB."""
-
-    sem: list[asyncio.Semaphore] = []  # noqa: RUF012 -- reset by _run
-
-    @classmethod
-    def get(cls) -> asyncio.Semaphore:
-        if not cls.sem:
-            cls.sem.append(asyncio.Semaphore(1))
-        return cls.sem[0]
+_local_gate = asyncio.Semaphore(1)  # one local engine at a time per run: each instance holds a model of about 1.4 GB
 
 
 def _cf_credentials() -> tuple[str, str] | None:
@@ -757,7 +758,7 @@ async def _local_transcribe_audio(flac: Path, language: str | None, *, timestamp
 
         # no shell: the template is split like a shell line, placeholders are filled per word, empty words dropped
         argv = [word for word in map(fill, shlex.split(template)) if word]
-        async with _LocalGate.get():
+        async with _local_gate:
             process = await asyncio.create_subprocess_exec(
                 *argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=child_environment()
             )
@@ -808,7 +809,7 @@ def srt(tsv: str) -> str:
 
 
 class ProviderError(RuntimeError):
-    """A Groq answer mapped onto the exit table; billed=None means the upload may have been charged."""
+    """A provider's answer mapped onto the exit table; billed=None means the upload may have been charged."""
 
     def __init__(self, message: str, exit_code: int, kind: str, billed: bool | None, wait: int = 0, http: int | None = None) -> None:
         super().__init__(message)
@@ -880,10 +881,6 @@ def _provider_error(exc: Exception, key: str) -> ProviderError:
     else:
         return ProviderError(f"Groq rejected the request (HTTP {status}): {detail}", 4, "rejected", billed=False)
     return error
-
-
-def _cooldown_left() -> int:
-    return groq_keys.wait_left()
 
 
 def output_id(path: str | Path, digest: str) -> str:
@@ -968,28 +965,7 @@ async def get_duration(file_path: str | Path, request_timeout: int = 30) -> floa
 
 
 async def _to_flac(source: Path) -> Path:
-    descriptor, temporary = tempfile.mkstemp(suffix=".flac", prefix="transcribe_")
-    os.close(descriptor)
-    output = Path(temporary)
-    command = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(source),
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-c:a",
-        "flac",
-        str(output),
-    ]
-    try:
-        await _run_ffmpeg(command, time_limit=600, label="FLAC transcode")
-    except BaseException:
-        await asyncio.to_thread(output.unlink, missing_ok=True)
-        raise
+    output = await _ffmpeg_file(["-i", str(source), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "flac"], ".flac", "transcribe_", 600, "FLAC transcode")
     metadata = await asyncio.to_thread(output.stat)
     log.info("[CORE] %s → FLAC 16k mono (%.1f MB)", source.name, metadata.st_size / 1024 / 1024)
     return output
@@ -1035,28 +1011,7 @@ def chunk_windows(
 
 
 async def _cut(source: Path, start: float, end: float) -> Path:
-    descriptor, temporary = tempfile.mkstemp(suffix=".flac", prefix="chunk_")
-    os.close(descriptor)
-    output = Path(temporary)
-    command = [
-        "ffmpeg",
-        "-y",
-        "-ss",
-        f"{start:.3f}",
-        "-i",
-        str(source),
-        "-t",
-        f"{end - start:.3f}",
-        "-c:a",
-        "flac",
-        str(output),
-    ]
-    try:
-        await _run_ffmpeg(command, time_limit=300, label="chunk cut")
-    except BaseException:
-        await asyncio.to_thread(output.unlink, missing_ok=True)
-        raise
-    return output
+    return await _ffmpeg_file(["-ss", f"{start:.3f}", "-i", str(source), "-t", f"{end - start:.3f}", "-c:a", "flac"], ".flac", "chunk_", 300, "chunk cut")
 
 
 async def _transcribe_flac(flac: Path, options: TranscribeOptions) -> str:
@@ -1154,13 +1109,11 @@ async def _run_chain(
 async def transcribe_path(path: str | Path, options: TranscribeOptions) -> tuple[str, str, str]:
     """Text, provider and model of the first chain member that succeeds; the last failure is raised."""
     made: list[Path] = []
-    lock = asyncio.Lock()
 
     async def get_flac() -> Path:  # the 16 kHz mono FLAC the Whisper providers take, made once and only when one of them runs
-        async with lock:
-            if not made:
-                made.append(await _to_flac(Path(path)))
-            return made[0]
+        if not made:
+            made.append(await _to_flac(Path(path)))
+        return made[0]
 
     try:
         return await _run_chain(Path(path), get_flac, options.providers, options)
@@ -1282,8 +1235,6 @@ def _collect(paths: list[Path], *, recursive: bool) -> tuple[list[Path], list[Pa
         elif raw.is_file():
             bucket = targets if raw.suffix.lower() in TRANSCRIBABLE_EXTENSIONS else ignored
             bucket.append(raw)
-        else:
-            err.print(f"[yellow]missing:[/] {raw}")
     return targets, ignored
 
 
@@ -1328,7 +1279,7 @@ def _extract_pdf_pages(source: Path) -> PdfExtraction:
                 page = document.load_page(index)  # type: ignore[no-untyped-call]
                 text = page.get_text("text") or ""
                 if text.strip():
-                    if not _digital_pdf_text([text]):
+                    if not _digital_pdf_text(text):
                         incomplete.append(index + 1)
                 else:
                     # PyMuPDF 1.28.2: bboxlog reports rendered images and vector
@@ -1348,17 +1299,14 @@ def _extract_pdf_pages(source: Path) -> PdfExtraction:
         document.close()  # type: ignore[no-untyped-call]
 
 
-def _digital_pdf_text(pages: list[str]) -> bool:
-    if not pages:
-        return False
-    text = "".join(pages)
+def _digital_pdf_text(text: str) -> bool:
     junk = sum(
         1
         for char in text
         if char == _PDF_REPLACEMENT_CHAR
         or (not char.isprintable() and char not in _PDF_ALLOWED_CONTROLS)
     )
-    return bool(text.strip()) and (junk / len(text) if text else 1.0) <= _PDF_MAX_JUNK_RATIO
+    return junk / len(text) <= _PDF_MAX_JUNK_RATIO
 
 
 def _extract_pdf_text(src: Path, source_name: str) -> tuple[str, bool]:
@@ -1684,10 +1632,11 @@ async def _transcribe_file(
 async def _run(
     targets: list[Path], opts: TranscribeOptions, out_dir: Path, jobs: int, *, force: bool
 ) -> list[_Result]:
+    global _local_gate  # noqa: PLW0603
     # Provider secrets come from the environment only; this CLI has no systemd unit, so it loads them itself.
     if any(m.suffix.lower() not in PDF_EXTENSIONS for m in targets):
         _load_secrets()
-    _LocalGate.sem.clear()
+    _local_gate = asyncio.Semaphore(1)  # a semaphore belongs to the event loop of its run
     _SAME_BYTES.clear()
     _prune_locks()
     sem = asyncio.Semaphore(jobs)
@@ -1908,7 +1857,7 @@ def _doctor() -> dict[str, Any]:
         "paths": {"output": str(DATA_DIR), "locks": str(CACHE_DIR / "locks"), "cache": str(CACHE_DIR)},
         "groq_keys": groq_keys.status(),  # configured order; names only, never values
         "gemini_keys": [{**row, "model": model} for model in models for row in groq_keys.status("gemini", model)],  # one row per key and model
-        "cooldown_seconds_left": _cooldown_left(),
+        "cooldown_seconds_left": groq_keys.wait_left(),
         "provider_retries": 0,
         "exit_codes": EXIT_CODES,
         "problems": problems,
@@ -2106,7 +2055,7 @@ def transcribe(
         return
 
     # the Groq cool-down only stops a run that has no other provider to fall back to
-    wait = _cooldown_left() if providers == (PROVIDER_GROQ,) and any(t.suffix.lower() not in PDF_EXTENSIONS for t in targets) else 0
+    wait = groq_keys.wait_left() if providers == (PROVIDER_GROQ,) and any(t.suffix.lower() not in PDF_EXTENSIONS for t in targets) else 0
     if wait:
         message = f"every Groq key is cooling, next in {wait} s; nothing sent"
         err.print(f"[red]{message}[/]")
@@ -2478,7 +2427,7 @@ def _self_check_provider_errors(root: Path) -> None:
         for exc, code, kind, billed in cases:
             error = _provider_error(exc, "GROQ_API_KEY")
             assert (error.exit_code, error.kind, error.billed) == (code, kind, billed), (exc, error.kind)
-        assert 0 < _cooldown_left() <= 7  # noqa: PLR2004 -- Retry-After fixture
+        assert 0 < groq_keys.wait_left() <= 7  # noqa: PLR2004 -- Retry-After fixture
         with patch(f"{__name__}._get_groq_client", side_effect=AssertionError("upload with every key cooling")):
             (root / "x.flac").write_bytes(b"x")
             try:
