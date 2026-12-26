@@ -2020,7 +2020,7 @@ def transcribe(
             else f"Cloudflare spend estimates support only {CF_DEFAULT_MODEL}"
             if model and providers == (PROVIDER_CF,) and model != CF_DEFAULT_MODEL
             else "--text prints one transcript: it takes one source, no --json, no --dry-run, no --timestamps"
-            if text and (len(paths) != 1 or json_out or dry_run or timestamps) else None
+            if text and (len(paths) != 1 or len(targets) > 1 or json_out or dry_run or timestamps) else None
         )
     except ValueError as exc:
         providers, flag_error = (), str(exc)
@@ -2403,6 +2403,7 @@ def _self_check(root: Path) -> None:
     output = root / "out"
     with (
         patch(f"{__name__}.CACHE_DIR", root / "cache"),
+        patch.object(paths, "STATE_DIR", root / "state"),  # never the user's run log
         patch(f"{__name__}._extract_pdf_text", return_value=(text, False)),
     ):
         first = asyncio.run(
@@ -2411,6 +2412,7 @@ def _self_check(root: Path) -> None:
         assert first.status == _ERROR
     with (
         patch(f"{__name__}.CACHE_DIR", root / "cache"),
+        patch.object(paths, "STATE_DIR", root / "state"),
         patch(f"{__name__}._extract_pdf_text", return_value=("completed", True)) as extract,
     ):
         second = asyncio.run(

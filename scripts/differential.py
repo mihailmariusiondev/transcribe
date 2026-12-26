@@ -29,7 +29,7 @@ def compare(cli, pdf, scratch):
         command = [cli, str(pdf), "--out", str(destination), "--json"]
         started = datetime.now(UTC).isoformat()
         before = time.monotonic()
-        env = {**os.environ, "XDG_CACHE_HOME": str(Path(temporary) / "cache")}
+        env = {**os.environ, **{f"XDG_{kind}_HOME": str(Path(temporary) / kind.lower()) for kind in ("CACHE", "DATA", "STATE")}}
         result = subprocess.run(command, capture_output=True, text=True, check=True, env=env, timeout=60)
         reference = poppler(pdf)
         stream_order = poppler(pdf, "-raw")

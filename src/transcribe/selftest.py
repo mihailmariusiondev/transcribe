@@ -27,7 +27,7 @@ def run_checks(*, live, fixture_check):
             check("selftest", "built-in PDF, preview and provider fixtures", lambda: fixture_check(root))
             return checks
 
-        env = {**os.environ, "XDG_CACHE_HOME": str(root / "cache"), "XDG_DATA_HOME": str(root / "data")}
+        env = {**os.environ, "XDG_CACHE_HOME": str(root / "cache"), "XDG_DATA_HOME": str(root / "data"), "XDG_STATE_HOME": str(root / "state")}
         tone, pdf, destination = (root / name for name in ("sample.wav", "sample.pdf", "sample.md"))
 
         def cli(*args):

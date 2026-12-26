@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 from http.client import IncompleteRead
 import importlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -1654,3 +1655,42 @@ def test_a_403_on_a_key_says_to_fix_it_and_exit_6_promises_no_single_try(gem, ca
     assert gem(str(gem.tone), "--json") == 6 and len(gem.gem_calls) > 3  # asked again
     assert "fix that key" not in envelope(capsys)["error"]["next_step"]
     assert "never retried" not in gem.mod.EXIT_CODES["6"]
+
+
+def test_text_refuses_a_folder_with_several_sources(cli, tmp_path, capsys):
+    folder = tmp_path / "several"
+    folder.mkdir()
+    for name in ("a.wav", "b.wav"):
+        shutil.copy(cli.tone, folder / name)
+    assert cli(str(folder), "--text", "--out", str(tmp_path / "o")) == 2
+    assert capsys.readouterr().out == "" and cli.uploads == []
+
+
+def test_the_selftests_leave_the_run_log_alone(cli, tmp_path, monkeypatch):
+    log = cli.mod.paths.STATE_DIR / "runs.jsonl"
+    monkeypatch.setattr(cli.mod, "_get_groq_client", cli.real_client)
+    (tmp_path / "self").mkdir()
+    cli.mod._self_check(tmp_path / "self")
+    assert not log.exists()
+    selftest = importlib.import_module("transcribe.selftest")
+    checks = selftest.run_checks(live=True, fixture_check=None)  # local only: doctor, dry run, a PDF
+    assert [c for c in checks if c["status"] == "fail"] == []
+    assert not log.exists()
+
+
+def test_differential_keeps_the_cli_out_of_the_user_directories(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("differential", ROOT / "scripts" / "differential.py")
+    differential = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(differential)
+    seen = {}
+
+    def run(command, **arguments):
+        seen.update(arguments["env"])
+        raise RuntimeError("stop before anything runs")
+
+    monkeypatch.setattr(differential.subprocess, "run", run)
+    (tmp_path / "a.pdf").write_bytes(b"%PDF")
+    with pytest.raises(RuntimeError):
+        differential.compare("transcribe", tmp_path / "a.pdf", tmp_path)
+    for kind in ("CACHE", "DATA", "STATE"):
+        assert pathlib.Path(seen[f"XDG_{kind}_HOME"]).is_relative_to(tmp_path), kind
