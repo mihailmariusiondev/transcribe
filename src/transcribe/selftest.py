@@ -24,7 +24,7 @@ def run_checks(*, live, fixture_check):
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         if not live:
-            check("--self-check", "built-in PDF, preview and provider fixtures", lambda: fixture_check(root))
+            check("selftest", "built-in PDF, preview and provider fixtures", lambda: fixture_check(root))
             return checks
 
         env = {**os.environ, "XDG_CACHE_HOME": str(root / "cache"), "XDG_DATA_HOME": str(root / "data")}
