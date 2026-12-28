@@ -1655,21 +1655,3 @@ def test_the_selftests_leave_the_run_log_alone(cli, tmp_path, monkeypatch):
     checks = selftest.run_checks(live=True, fixture_check=None)  # local only: doctor, dry run, a PDF
     assert [c for c in checks if c["status"] == "fail"] == []
     assert not log.exists()
-
-
-def test_differential_keeps_the_cli_out_of_the_user_directories(tmp_path, monkeypatch):
-    spec = importlib.util.spec_from_file_location("differential", ROOT / "scripts" / "differential.py")
-    differential = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(differential)
-    seen = {}
-
-    def run(command, **arguments):
-        seen.update(arguments["env"])
-        raise RuntimeError("stop before anything runs")
-
-    monkeypatch.setattr(differential.subprocess, "run", run)
-    (tmp_path / "a.pdf").write_bytes(b"%PDF")
-    with pytest.raises(RuntimeError):
-        differential.compare("transcribe", tmp_path / "a.pdf", tmp_path)
-    for kind in ("CACHE", "DATA", "STATE"):
-        assert pathlib.Path(seen[f"XDG_{kind}_HOME"]).is_relative_to(tmp_path), kind

@@ -165,8 +165,6 @@ PDF extraction.
 
 ## Command reference
 
-<!-- cli-help:start -->
-
 **`transcribe`**
 
 ```text
@@ -269,19 +267,14 @@ The debug records of the last N transcriptions (default 10), oldest first: model
 The log is $XDG_STATE_HOME/transcribe/runs.jsonl (default ~/.local/state/transcribe); one JSON line per file, never a secret or a transcript.
 ```
 
-<!-- cli-help:end -->
-
 ## Development
 
 ```sh
 uv sync --locked
 uv run --locked pytest
-uv run --locked python scripts/command-inventory.py --check
 ```
 
-Update the command reference with
-`uv run --locked python scripts/command-inventory.py`. The tests block network
-sockets. `scripts/differential.py` compares local PDF extraction with Poppler.
+The tests block network sockets.
 
 See the [changelog](CHANGELOG.md), [MIT license](LICENSE) and
 [security reporting instructions](SECURITY.md).
