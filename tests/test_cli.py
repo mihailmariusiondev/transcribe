@@ -1361,6 +1361,37 @@ def test_a_silent_piece_is_never_sent_but_a_quiet_one_with_sound_is(gem, capsys)
     capsys.readouterr()
 
 
+@pytest.mark.parametrize("name", ["uneven.aac", "uneven.m4a"])
+def test_gemini_aac_goes_whole_in_a_file_that_says_its_length(gem, capsys, name):
+    """Raw ADTS carries no length: ffprobe and Gemini guess it from the bit rate of the first frames, so a loud start and a quiet rest lose the end."""
+    source = gem.home / name
+    sound(source, "anoisesrc=d=3:r=16000", "-af", "apad=whole_dur=12", "-c:a", "aac", "-b:a", "64k")
+    assert gem(str(source), "--json") == 0
+    assert len(gem.gem_calls) == 1
+    audio = gem.gem_calls[0][1]["contents"][0]["parts"][0]["inline_data"]
+    sent = gem.home / "sent"
+    sent.write_bytes(base64.b64decode(audio["data"]))
+    probe = ["ffprobe", "-v", "error", "-show_entries", "format=format_name,duration", "-of", "json", str(sent)]
+    found = json.loads(subprocess.run(probe, check=True, capture_output=True).stdout)["format"]
+    assert audio["mime_type"] == "audio/mp4" and "mp4" in found["format_name"]
+    assert float(found["duration"]) == pytest.approx(12, abs=0.2)
+
+
+def test_gemini_aac_that_cannot_be_copied_into_m4a_is_sent_as_flac(gem, capsys):
+    damaged = gem.home / "damaged.aac"
+    sound(damaged, "anoisesrc=d=3:r=16000", "-c:a", "aac", "-b:a", "64k")
+    data, at, frame = bytearray(damaged.read_bytes()), 0, 0
+    while at + 7 <= len(data):
+        length = (data[at + 3] & 3) << 11 | data[at + 4] << 3 | data[at + 5] >> 5
+        if frame % 8 == 2 and frame > 8:
+            data[at + 2] |= 15 << 2  # a sample rate that does not exist: ffmpeg decodes past it, but cannot copy it into M4A
+        at, frame = at + length, frame + 1
+    damaged.write_bytes(data)
+    assert gem(str(damaged), "--json") == 0
+    assert "- **Provider**: gemini" in body(envelope(capsys)) and len(gem.gem_calls) == 1
+    assert gem.gem_calls[0][1]["contents"][0]["parts"][0]["inline_data"]["mime_type"] == "audio/flac"
+
+
 def test_gemini_codec_it_cannot_copy_is_sent_as_flac(gem, capsys):
     odd = gem.home / "odd.wav"
     sound(odd, "sine=d=2", "-c:a", "adpcm_ima_wav")

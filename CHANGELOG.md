@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Gemini gets AAC (`.m4a`, `.mp4`, `.aac`) in an M4A, not as raw ADTS. Raw ADTS carries no length, so the length was guessed from the bit rate and the end of the audio could be left out of the transcript without any error. A transcript already made stays cached; run it again with `--no-cache` if its end is missing.
 - `--provider groq` with no key set is exit 3 (auth), as the exit table says and as Gemini does; it was exit 1.
 - A control character in `--context`, a transcript or a PDF text no longer ends as `read-back mismatch after write` with the file written.
 - `--timestamps -o FILE.md` also writes the `.srt` of the cache copy, so a later run of the same audio is a cache hit instead of a second upload.

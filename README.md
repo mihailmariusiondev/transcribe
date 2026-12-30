@@ -93,7 +93,7 @@ resolved paths.
   providers. The `.md` header names the model that wrote it.
 - Keys: `TRANSCRIBE_GEMINI_KEYS` names the variables that hold them (default `GEMINI_API_KEY`); a request
   uses one that is not cooling down. Limits are tracked per key and model. The client stream-copies compatible
-  audio codecs (others go as lossless FLAC) and validates each answer.
+  audio codecs (AAC in an M4A, others as lossless FLAC) and validates each answer.
 - `TRANSCRIBE_PROVIDERS` or `--provider` (which wins) sets the chain by hand:
   a comma list of `gemini`, `cloudflare`, `groq` and `local`, each at most
   once, tried in order. The first member that succeeds writes the whole

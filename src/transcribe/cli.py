@@ -95,7 +95,8 @@ _GEMINI_BACKOFF = 10  # first wait after a 5xx or a lost answer, doubling up to 
 _GEMINI_MAX_COOL_WAIT = 180  # a longer cool-down of every key makes this model fail: the whole audio restarts on the next one
 _SPEAKER = re.compile(r"^([^\W\d_][\w .'-]{0,30}):", re.MULTILINE)  # "Ana:" or "Speaker 1:" at the start of a line
 _GEMINI_AUDIO = {  # ffprobe codec name -> (suffix of the stream-copied piece, MIME); any other codec would need a re-encode
-    "aac": (".aac", "audio/aac"), "mp3": (".mp3", "audio/mpeg"), "opus": (".ogg", "audio/ogg"), "vorbis": (".ogg", "audio/ogg"),
+    # AAC goes in M4A, never raw (.aac, ADTS): that says no length, and a length guessed from the bit rate loses the end of the audio
+    "aac": (".m4a", "audio/mp4"), "mp3": (".mp3", "audio/mpeg"), "opus": (".ogg", "audio/ogg"), "vorbis": (".ogg", "audio/ogg"),
     "flac": (".flac", "audio/flac"), "pcm_s16le": (".wav", "audio/wav"), "pcm_s24le": (".wav", "audio/wav"),
 }
 _gemini_next: dict[tuple[str, str], float] = {}  # (key name, model) -> monotonic time of its next free request slot
@@ -623,6 +624,21 @@ async def _gemini_run(source: Path, get_flac: Callable[[], Awaitable[Path]], opt
         codec = await _gemini_codec(source)
     except ProviderError:  # a codec Gemini does not take: the lossless FLAC the other engines use
         source, codec = await get_flac(), (".flac", "audio/flac")
+    if codec[0] != ".m4a":
+        return await _gemini_whole(source, codec, options)
+    # the whole audio in M4A first: a raw .aac source has no length either, and the pieces would be cut at a guessed one
+    try:
+        whole = await _ffmpeg_file(["-i", str(source), "-map", "0:a:0", "-vn", "-c:a", "copy"], codec[0], "whole_", 300, "AAC into M4A")
+    except (RuntimeError, TimeoutError):  # damaged frames cannot be copied: they can still be decoded
+        return await _gemini_whole(await get_flac(), (".flac", "audio/flac"), options)
+    try:
+        return await _gemini_whole(whole, codec, options)
+    finally:
+        await asyncio.to_thread(whole.unlink, missing_ok=True)
+
+
+async def _gemini_whole(source: Path, codec: tuple[str, str], options: TranscribeOptions) -> tuple[str, str, str]:
+    """:func:`_gemini_run` once ``source`` is something whose length can be read."""
     seconds = await get_duration(source)
     _note(audio_s=round(seconds, 2))
     windows = gemini_windows(seconds)
