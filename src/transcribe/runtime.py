@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
 import os
-from pathlib import Path
 import re
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 from transcribe.paths import setting
-
 
 SECRET_NAMES = ("GROQ_API_KEY", "CLOUDFLARE_WORKERS_AI_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "GEMINI_API_KEY")
 _REGISTERED_NAMES = frozenset(
@@ -62,7 +61,7 @@ def gemini_key_names() -> tuple[str, ...]:
 
 
 _GEMINI_DEFAULT_RPM = 5  # the default per-model limit of the big models; the lite ones allow 15
-_GEMINI_DEFAULT_MODELS = "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash"  # one model per audio, in this order
+_GEMINI_DEFAULT_MODELS = "gemini-4-hydrogen"  # never another model on its own: TRANSCRIBE_GEMINI_MODELS lists the ones allowed, best first
 
 
 def gemini_models(only: str | None = None) -> dict[str, int]:

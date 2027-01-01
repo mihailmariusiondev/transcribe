@@ -25,10 +25,12 @@ Engine rule, no exceptions for agents:
   the language (the prompt already says Spanish, Romanian, English or a mix),
   and never route audio through another tool (Whisper by hand, a web AI,
   another CLI).
-- With no configured chain the default is Gemini, and Whisper (Cloudflare, then
-  Groq) follows only when the caller gives `--lang` with one code that is not
-  `ro`, for example `--lang es` for fast dictation. Romanian or mixed audio: no
-  `--lang`.
+- With no configured chain the engine is Gemini alone; no other engine or model
+  steps in on its own.
+- `[repetición quitada]`: a loop was cut to one copy. No `[falta texto]` does not
+  mean that nothing is missing.
+- `[falta texto: ...]` at the end of a text: speech the local engine could not
+  write. Say so; do not fill it in.
 - One model writes a whole audio, from the first second to the last (one
   request up to 1 h, 30-min pieces after that). A busy model is retried;
   only a model or provider that cannot finish restarts the whole audio on the next one.

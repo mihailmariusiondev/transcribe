@@ -16,7 +16,6 @@ from transcribe import paths
 from transcribe.durable import atomic_text_write, exclusive_file_lock
 from transcribe.runtime import gemini_key_names, groq_key_names
 
-
 _NAMES = {"groq": groq_key_names, "gemini": gemini_key_names}
 
 

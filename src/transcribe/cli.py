@@ -5,20 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-from collections import defaultdict, deque
-from contextvars import ContextVar
-from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 import email.utils
 import glob
 import hashlib
-from http.client import HTTPException
 import json
 import logging
 import math
 import os
-from pathlib import Path
 import re
 import shlex
 import shutil
@@ -29,17 +22,28 @@ import tempfile
 import threading
 import time
 import traceback
-from typing import TYPE_CHECKING, Annotated, Any
 import urllib.error
 import urllib.request
+from collections import defaultdict, deque
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from http.client import HTTPException
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Any
 from zoneinfo import ZoneInfo
 
 import pymupdf
-from rich.console import Console
 import typer
+from rich.console import Console
 
 from transcribe import budget, groq_keys, paths
-from transcribe.durable import _clean_current_source_markdown, atomic_text_write, exclusive_file_lock
+from transcribe.durable import (
+    _clean_current_source_markdown,
+    atomic_text_write,
+    exclusive_file_lock,
+)
 from transcribe.paths import CACHE_DIR, CONFIG_FILE, DATA_DIR, SECRETS_FILE
 from transcribe.response import violations
 from transcribe.runtime import (
@@ -54,7 +58,12 @@ from transcribe.runtime import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+    from collections.abc import (
+        AsyncGenerator,
+        Awaitable,
+        Callable,
+        Generator,
+    )
 
     from openai import AsyncOpenAI
 
@@ -75,7 +84,7 @@ PROVIDER_GEMINI = "gemini"
 PROVIDER_PDF = "pymupdf"
 GROQ_DEFAULT_MODEL = "whisper-large-v3-turbo"
 CF_DEFAULT_MODEL = "@cf/openai/whisper-large-v3-turbo"
-DEFAULT_PROVIDERS = PROVIDER_GEMINI  # Gemini only; Whisper joins it only for an explicit single non-Romanian --lang, see _chain
+DEFAULT_PROVIDERS = PROVIDER_GEMINI
 _PROVIDER_SECRETS = {PROVIDER_CF: ("CLOUDFLARE_WORKERS_AI_TOKEN", "CLOUDFLARE_ACCOUNT_ID")}  # Groq: groq_key_names(), Gemini: gemini_key_names()
 _KEY_BLOCKS = ("rate_limited", "auth", "challenge")  # a Groq answer about this key only: use the next configured key
 _CF_API_ROOT = "https://api.cloudflare.com/client/v4"
@@ -211,7 +220,7 @@ _finished_uploads = 0  # those of finished files: an interrupt no longer leaves 
 
 
 @contextlib.contextmanager
-def _upload() -> Iterator[None]:
+def _upload() -> Generator[None]:
     """Around one paid request. It stays open unless the ProviderError raised inside says ``billed=False``: nothing left, or a plain refusal."""
     global _open_uploads  # noqa: PLW0603
     run = _RUN.get()
@@ -317,7 +326,7 @@ def _note(**fields: Any) -> None:
         run.update(fields)
 
 
-def _attempt_result(error: Exception) -> str:
+def _attempt_result(error: BaseException) -> str:
     kind, http = getattr(error, "kind", "error"), getattr(error, "http", None)
     if kind == "rate_limited":
         return "http_429"
@@ -326,7 +335,7 @@ def _attempt_result(error: Exception) -> str:
     return kind
 
 
-def _attempt(model: str, key: str | None, piece: int | None, started: float, error: Exception | None = None, usage: Any = None) -> None:
+def _attempt(model: str, key: str | None, piece: int | None, started: float, error: BaseException | None = None, usage: Any = None) -> None:
     """One request or provider try into the debug record: its duration, outcome and the token counts Gemini reports (key is the env-var name, never the secret)."""
     if (run := _RUN.get()) is None:
         return
@@ -363,7 +372,8 @@ def _gemini_cool_seconds(body: dict[str, Any], headers: dict[str, str]) -> int:
     """How long a 429 keeps its key out: until midnight Pacific (+5 min) for a daily limit, else the retryDelay, else Retry-After, else 60 s."""
     if "PerDay" in json.dumps(body):
         return _until_pacific_midnight()
-    failure = body.get("error") if isinstance(body.get("error"), dict) else {}
+    error = body.get("error")
+    failure = error if isinstance(error, dict) else {}
     for detail in failure.get("details") or []:
         with contextlib.suppress(AttributeError, ValueError):
             return math.ceil(float(detail["retryDelay"].removesuffix("s"))) + 1
@@ -371,7 +381,8 @@ def _gemini_cool_seconds(body: dict[str, Any], headers: dict[str, str]) -> int:
 
 
 def _gemini_error(status: int, body: dict[str, Any], headers: dict[str, str] | None = None) -> ProviderError:
-    failure = body.get("error") if isinstance(body.get("error"), dict) else {}
+    error = body.get("error")
+    failure = error if isinstance(error, dict) else {}
     detail = _redact(str(failure.get("message") or "no detail"))
     if status in (401, 403) or "API_KEY_INVALID" in json.dumps(failure):  # an invalid key answers 400
         return ProviderError(f"Gemini refused the key (HTTP {status}): {detail}", 3, "auth", billed=None if status == 403 else False, http=status)  # noqa: PLR2004
@@ -461,7 +472,7 @@ def gemini_windows(duration: float) -> list[tuple[float, float]]:
     if duration <= _GEMINI_WHOLE_SECONDS:
         return [(0, duration)]
     count = math.ceil(duration / _GEMINI_PIECE_SECONDS)
-    windows = [(i * _GEMINI_PIECE_SECONDS, min((i + 1) * _GEMINI_PIECE_SECONDS, duration)) for i in range(count)]
+    windows: list[tuple[float, float]] = [(i * _GEMINI_PIECE_SECONDS, min((i + 1) * _GEMINI_PIECE_SECONDS, duration)) for i in range(count)]
     if windows[-1][1] - windows[-1][0] < _GEMINI_MIN_PIECE_SECONDS:
         windows[-2:] = [(windows[-2][0], duration)]
     return windows
@@ -658,6 +669,30 @@ async def _gemini_whole(source: Path, codec: tuple[str, str], options: Transcrib
     raise last
 
 
+def _repeat(words: list[str]) -> tuple[int, int] | None:
+    """First and last word to drop where five words (or one, over and over) come four times in a row, so that one copy stays."""
+    for size in range(5, 41):
+        run = 0
+        for i in range(size, len(words)):
+            run = run + 1 if words[i] == words[i - size] else 0
+            if run >= 3 * size:
+                start, end = i - run - size + 1, i
+                while end + 1 < len(words) and words[end + 1] == words[end + 1 - size]:
+                    end += 1
+                period = next(p for p in range(1, size + 1) if all(words[k] == words[k - p] for k in range(start + p, end + 1)))
+                return start + period, start + (end - start + 1) // period * period - 1
+    return None
+
+
+def _unloop(text: str) -> str:
+    """``text`` with every such repeat cut to one copy: an engine repeating itself, not something somebody says."""
+    while True:
+        spans = list(re.finditer(r"\w+", re.sub(r"(?m)^[\d.]+\t[\d.]+\t", lambda stamp: " " * len(stamp[0]), text)))
+        if not (found := _repeat([span[0].lower() for span in spans])):
+            return text
+        text = text[: spans[found[0] - 1].end()] + text[spans[found[1]].end() :]
+
+
 _local_gate = asyncio.Semaphore(1)  # one local engine at a time per run: each instance holds a model of about 1.4 GB
 
 
@@ -742,8 +777,8 @@ async def _cf_transcribe_audio(
     result = reply.get("result")
     usage = result.get("usage") if isinstance(result, dict) else None
     neurons = usage.get("neurons") if isinstance(usage, dict) else None
-    if type(neurons) in (int, float) and math.isfinite(neurons) and neurons >= 0:
-        budget.adjust(day, neurons - estimate)
+    if type(neurons) in (int, float) and math.isfinite(neurons) and neurons >= 0:  # ty: ignore[invalid-argument-type, unsupported-operator] -- type() already says int or float
+        budget.adjust(day, neurons - estimate)  # ty: ignore[unsupported-operator]
     if timestamps:
         return _segments_tsv(result)
     return _checked_response("transcribe", result, billed=True)["text"].strip()
@@ -788,7 +823,12 @@ async def _local_transcribe_audio(flac: Path, language: str | None, *, timestamp
         if process.returncode != 0:
             message = f"local engine failed (exit {process.returncode}): {stderr.decode(errors='replace')[-300:].strip()}"
             raise RuntimeError(message)
-        return result.read_text(encoding="utf-8").strip()  # a missing file is an OSError, reported as a local failure
+        # a long audio comes as very long lines: a break after the first sentence end past 400 characters, no word touched
+        text = re.sub(r"([^\n]{400,}?[.?!…]) +", r"\1\n\n", result.read_text(encoding="utf-8").strip())  # a missing file is an OSError, reported as a local failure
+        for missing in re.findall(r"(?m)^warning: (.*few or no words.*)$", stderr.decode(errors="replace")):  # the engine heard speech it could not write
+            log.warning("local engine: %s", missing)
+            text = f"{text}\n[falta texto: {missing.strip()}]".strip()
+        return text
 
 
 # shortcut: timed text travels through the chunk pipeline as "start<TAB>end<TAB>text" lines (seconds), so the str-based
@@ -916,15 +956,9 @@ class TranscribeOptions:
     allow_empty: bool = False  # --allow-empty: a recording without speech is a result (nothing written), not an error
 
 
-def _whisper_language(language: str | None) -> bool:
-    """True for one explicit language code that is not Romanian (Whisper is poor on Romanian): the only case where Whisper may follow Gemini on its own."""
-    code = (language or "").strip().lower().split("-")[0]  # "ro", "ron", "rum", "rom", "romanian", "rumano", "română", "roumain": all Romanian
-    return bool(code) and "," not in code and code != "ro" and not code.startswith(("ron", "rom", "rum", "rou"))
-
-
-def _chain(raw: str | None, language: str | None = None) -> tuple[str, ...]:
-    """The ordered providers: ``raw`` (--provider) or TRANSCRIBE_PROVIDERS as the operator wrote it, else Gemini, plus Cloudflare then Groq Whisper when the caller passed an explicit ``language`` that is not Romanian."""
-    default = f"{DEFAULT_PROVIDERS},{PROVIDER_CF},{PROVIDER_GROQ}" if _whisper_language(language) else DEFAULT_PROVIDERS
+def _chain(raw: str | None) -> tuple[str, ...]:
+    """The ordered providers: ``raw`` (--provider) or TRANSCRIBE_PROVIDERS as the operator wrote it, else Gemini alone: no other engine steps in on its own."""
+    default = DEFAULT_PROVIDERS
     names = tuple(n.strip() for n in (raw or optional_text("TRANSCRIBE_PROVIDERS") or default).split(",") if n.strip())
     unknown = [n for n in names if n not in (PROVIDER_CF, PROVIDER_LOCAL, PROVIDER_GROQ, PROVIDER_GEMINI)]
     if unknown or not names or len(set(names)) != len(names):
@@ -944,7 +978,7 @@ def _max_bytes(provider: str = PROVIDER_GROQ) -> int:
     return int(optional_decimal(name, Decimal(default), minimum=Decimal(1)) * 1024 * 1024)
 
 
-async def _run_ffmpeg(command: list[str], time_limit: int, label: str) -> tuple[bytes, bytes]:
+async def _run_ffmpeg(command: list[str], time_limit: float, label: str) -> tuple[bytes, bytes]:
     process = await asyncio.create_subprocess_exec(
         *command,
         stdin=asyncio.subprocess.DEVNULL,
@@ -1109,6 +1143,11 @@ async def _run_chain(
                 return await _gemini_run(source, get_flac, step)
             _tried(name, _model_of(step))
             text = await _transcribe_with(await get_flac(), source.name, step)
+            if (cut := _unloop(text)) != text:
+                if name != providers[-1]:
+                    raise ProviderError("answer discarded: the same words four times in a row (a loop)", 4, "incomplete", billed=name != PROVIDER_LOCAL)
+                log.warning("%s: a repeat was cut to one copy", name)  # no other engine left: the rest of the text is worth keeping
+                text = f"{cut}{' ' if step.timestamps else chr(10)}[repetición quitada]"  # a timed text is one row per line
             _attempt(_model_of(step), None, None, started)
             return text, name, _model_of(step)
         except _TRANSCRIBE_ERRORS as exc:
@@ -1161,7 +1200,7 @@ class LedgerMeta:
 
 
 def render_ledger_md(meta: LedgerMeta, text: str) -> str:
-    stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     lines = [
         f"# {meta.src.name}",
         "",
@@ -1487,7 +1526,7 @@ _SAME_BYTES: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
 @contextlib.asynccontextmanager
-async def _lock_wait(path: Path, timeout: float) -> AsyncIterator[bool]:
+async def _lock_wait(path: Path, timeout: float) -> AsyncGenerator[bool]:
     """Hold the file lock, polling until ``timeout``; yields False if another process still holds it."""
     deadline = time.monotonic() + timeout
     while True:
@@ -1884,8 +1923,8 @@ def _doctor() -> dict[str, Any]:
     epilog=(
         "[bold]Output:[/bold] [cyan]$XDG_DATA_HOME/transcribe/{stem}__{sha256-12}.md[/cyan] "
         "(deterministic per source)\n"
-        "[bold]Engine:[/bold] Google Gemini only, one model from start to end of an audio (several keys supported, TRANSCRIBE_GEMINI_KEYS; models in order, TRANSCRIBE_GEMINI_MODELS; a model that cannot finish restarts the whole audio on the next); under 1 h in one request, longer in 30-min pieces on the same model; no language detection, the prompt says Spanish, Romanian, English or a mix. "
-        "Whisper (cloudflare, then groq) follows only when --lang is one code that is not Romanian (--lang es); --provider or TRANSCRIBE_PROVIDERS overrides the chain.\n"
+        "[bold]Engine:[/bold] Google Gemini only, one model from start to end of an audio (several keys supported, TRANSCRIBE_GEMINI_KEYS; one built in, TRANSCRIBE_GEMINI_MODELS allows more, best first; a model that cannot finish restarts the whole audio on the next); under 1 h in one request, longer in 30-min pieces on the same model; no language detection, the prompt says Spanish, Romanian, English or a mix. "
+        "No other engine steps in on its own; --provider or TRANSCRIBE_PROVIDERS overrides the chain.\n"
         "[bold]--text:[/bold] print just the transcript on stdout.\n"
         "[bold]--model:[/bold] model id of the one provider named by --provider (for gemini it replaces the model chain; the .md header names the model that wrote it).\n"
         "[bold]--context:[/bold] names/jargon for spelling bias (≤224 tokens).\n"
@@ -1906,7 +1945,7 @@ def _doctor() -> dict[str, Any]:
 def transcribe(
     paths: Annotated[list[Path], typer.Argument(help="Audio/video/PDF files or folders")],
     lang: Annotated[
-        str, typer.Option("--lang", "--language", "-l", help="Optional: one code (es) also lets Whisper follow Gemini unless it is ro; a comma list (es,ro) tells Gemini the speakers mix them. Default: none (Gemini is told es/ro/en or a mix)")
+        str, typer.Option("--lang", "--language", "-l", help="Optional: the language of the audio; a comma list (es,ro) says the speakers mix them. Default: none (Gemini is told es/ro/en or a mix)")
     ] = "",
     context: Annotated[
         str, typer.Option("--context", "-c", help="Names/jargon to bias spelling (≤224 tok)")
@@ -1977,7 +2016,7 @@ def transcribe(
     if out_dir.suffix.lower() == ".md":
         output_name, out_dir = out_dir.name, out_dir.parent
     try:
-        providers = _chain(provider, lang)
+        providers = _chain(provider)
         if PROVIDER_GEMINI in providers:
             gemini_models(model)  # an empty TRANSCRIBE_GEMINI_MODELS is a usage error, not a crash in the run
         flag_error = (
@@ -2130,7 +2169,7 @@ def transcribe(
             "counts": {"ok": len(ok), "skipped": len(skipped), "error": len(errors)},
         }
         failure = _error(
-            "files_failed" if code == 1 else "upstream" if code == 6 else worst.kind,  # noqa: PLR2004
+            "files_failed" if code == 1 else "upstream" if code == 6 else worst.kind,  # noqa: PLR2004  # ty: ignore[missing-union-attribute] -- codes 1 and 6 do not read it
             f"{len(errors)} of {len(results)} file(s) failed: "
             + "; ".join(f"{r.path.name}: {'incomplete output written, review required' if r.detail.endswith('.md') else r.detail}" for r in errors),
             {1: "Fix the cause and rerun the same command; finished outputs are skipped, never redone.",
@@ -2145,7 +2184,7 @@ def transcribe(
         ) if errors else None
         if failure and code == 6:  # noqa: PLR2004
             failure["write_happened"] = "unknown"  # a billed upload may have landed
-        _emit(_envelope(("error" if code == 1 else "unconfirmed" if code == 6 else worst.kind) if errors else "ok", code, data, failure))  # noqa: PLR2004
+        _emit(_envelope(("error" if code == 1 else "unconfirmed" if code == 6 else worst.kind) if errors else "ok", code, data, failure))  # noqa: PLR2004  # ty: ignore[missing-union-attribute]
     if errors:
         raise typer.Exit(code)
 
@@ -2185,7 +2224,7 @@ def main() -> None:
         sys.stdout.flush()
     except KeyboardInterrupt:
         sys.exit(_stopped("Interrupted.", _open_uploads - _finished_uploads, json_out="--json" in sys.argv))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 -- the last catch: it prints the traceback and ends in the envelope
         if type(exc).__name__ == "Abort":  # click's name for Ctrl+C
             sys.exit(_stopped("Interrupted.", _open_uploads - _finished_uploads, json_out="--json" in sys.argv))
         traceback.print_exc()
@@ -2208,12 +2247,12 @@ def _main() -> None:
         if getattr(exc, "exit_code", None) != 2 or not hasattr(exc, "format_message"):  # noqa: PLR2004
             raise
         if "--json" in sys.argv:
-            message = exc.format_message()
+            message = exc.format_message()  # ty: ignore[not-callable]
             near = re.search(r"No such option: (\S+) \(Possible options: ([^,)]+)", message)  # click's own suggestion, as a full command
             step = "Did you mean `%s`?" % shlex.join(["transcribe", *(near[2] if a.split("=")[0] == near[1] else a for a in args)]) if near else "Fix the arguments; see --help."
             _emit(_envelope("usage", 2, error=_error("usage", message, step)))
         else:
-            exc.show()
+            exc.show()  # ty: ignore[missing-attribute]
         sys.exit(2)
     sys.exit(code or 0)
 
@@ -2254,7 +2293,7 @@ def _doctor_main(rest: list[str], *, json_out: bool) -> None:
                 problem.kind, str(problem), step, retryable=problem.kind == "unavailable"
             )
     if json_out:
-        _emit(_envelope("ok" if not code else "degraded" if code == 1 else failure["code"], code, report, failure))
+        _emit(_envelope("ok" if not code else "degraded" if code == 1 else failure["code"], code, report, failure))  # ty: ignore[not-subscriptable] -- a code other than 0 always has a failure
     else:
         sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     sys.exit(code)

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- No other engine or model steps in on its own: the built-in chain is Gemini alone with one model (`--lang` no longer adds Whisper; `TRANSCRIBE_GEMINI_MODELS` and `--provider` still list more).
+- An answer that says the same words four times in a row is a loop: with another engine left it is discarded, else the text is kept, the repeat cut to one copy and `[repetición quitada]` added (Gemini keeps its own check).
+- Local engine: a long text comes in paragraphs, and speech it heard without words is marked `[falta texto: ...]` at the end. The mark only passes on the engine's own warning: it does not catch every loss, large ones included.
+- The date in the `.md` header is the local time, with its zone (it was UTC).
+- `selftest` no longer prints the errors its own fixtures provoke.
 - Gemini gets AAC (`.m4a`, `.mp4`, `.aac`) in an M4A, not as raw ADTS. Raw ADTS carries no length, so the length was guessed from the bit rate and the end of the audio could be left out of the transcript without any error. A transcript already made stays cached; run it again with `--no-cache` if its end is missing.
 - `--provider groq` with no key set is exit 3 (auth), as the exit table says and as Gemini does; it was exit 1.
 - A control character in `--context`, a transcript or a PDF text no longer ends as `read-back mismatch after write` with the file written.

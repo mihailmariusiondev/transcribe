@@ -6,9 +6,9 @@ the rest, so the paid spend of a month is the sum over its days of the neurons a
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 import json
 import math
+from datetime import UTC, datetime
 
 from transcribe import paths
 from transcribe.durable import atomic_text_write, exclusive_file_lock

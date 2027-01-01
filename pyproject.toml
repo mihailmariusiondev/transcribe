@@ -29,3 +29,8 @@ dev = ["pytest==9.2.0", "pytest-socket==0.8.1"]
 [tool.pytest.ini_options]
 addopts = "--disable-socket --allow-unix-socket"  # asyncio needs a local socketpair; network sockets stay blocked
 testpaths = ["tests"]
+
+# The tests hang fakes on functions and read loose dicts: none of it runs in the program.
+[[tool.ty.overrides]]
+include = ["tests/**"]
+rules = { missing-attribute = "ignore", missing-union-attribute = "ignore", invalid-argument-type = "ignore", not-subscriptable = "ignore", invalid-assignment = "ignore", invalid-raise = "ignore" }

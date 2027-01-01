@@ -5,15 +5,15 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
-from pathlib import Path
 import tempfile
 import threading
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from transcribe.paths import CACHE_DIR, DATA_DIR
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 _LOCK_GUARD = threading.RLock()
 _HELD_LOCKS: dict[Path, tuple[int, int, int, int]] = {}
@@ -142,7 +142,7 @@ def _open_lock_file(path: Path) -> int:
 
 
 @contextlib.contextmanager
-def exclusive_file_lock(lock_path: Path, *, blocking: bool) -> Iterator[bool]:
+def exclusive_file_lock(lock_path: Path, *, blocking: bool) -> Generator[bool]:
     """Acquire one process-reentrant exclusive flock without symlink following."""
     path = lock_path.absolute()
     process = os.getpid()

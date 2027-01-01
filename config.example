@@ -2,8 +2,7 @@
 # TRANSCRIBE_PROVIDERS=gemini,groq
 # Names of the environment variables that hold your Gemini keys, tried in order.
 TRANSCRIBE_GEMINI_KEYS=GEMINI_API_KEY
-# With the default chain, Whisper (Cloudflare, then Groq) follows Gemini only for an explicit --lang that is one code other than ro;
-# TRANSCRIBE_PROVIDERS replaces that default.
+# TRANSCRIBE_PROVIDERS replaces the default chain; no other engine steps in on its own.
 # Zero keeps Cloudflare usage within the free allowance.
 TRANSCRIBE_CF_MONTHLY_CAP_USD=0
 # Set the path to your own local engine and preserve the placeholders.

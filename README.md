@@ -69,17 +69,14 @@ non-secret settings. The environment and the optional dotenv file named by
 resolved paths.
 
 - Engine rule (agents: read this first). The provider chain is `--provider`,
-  else `TRANSCRIBE_PROVIDERS`, else the default `gemini`. The default gains
-  Cloudflare, then Groq Whisper after Gemini only when the caller passes
-  `--lang` with one code that is not Romanian (`--lang es`), because Whisper
-  is poor on Romanian; an explicit list replaces the default, so `--lang`
-  then adds nothing. Gemini gets one prompt that says the audio may be
+  else `TRANSCRIBE_PROVIDERS`, else the default `gemini`, alone: no other
+  engine steps in on its own. Gemini gets one prompt that says the audio may be
   Spanish, Romanian or English, or a mix: there is no language detection and
   nothing asks. A configured `TRANSCRIBE_LANG` is a Gemini hint, not that
   choice.
-- One model from the start to the end of an audio, in the order of
-  `TRANSCRIBE_GEMINI_MODELS` (`model[:rpm]`, default 5 requests a minute;
-  built-in `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`).
+- One model from the start to the end of an audio: `gemini-4-hydrogen`, and no
+  other on its own. `TRANSCRIBE_GEMINI_MODELS` (`model[:rpm]`, default 5
+  requests a minute) names the models allowed, best first.
   Up to 1 h the whole audio goes in one request; longer audio goes in
   consecutive 30-minute pieces on the same model, each given the last lines
   and speaker names of the piece before. A 429 cools that key down for that
@@ -105,6 +102,12 @@ resolved paths.
 - Cloudflare uses the daily free allowance before the local monthly cap.
   Set `TRANSCRIBE_CF_MONTHLY_CAP_USD=0` for free allowance only.
   The ledger covers runs sharing the same XDG state directory.
+- An answer that says the same words four times in a row is a loop: with another
+  engine left it is discarded; else the repeat is cut to one copy and the text
+  ends with `[repetición quitada]`. A long local text comes in paragraphs. When
+  the local engine writes `warning: ... few or no words` on stderr, the text ends
+  with `[falta texto: ...]`. That mark only copies the engine's warning: speech
+  can be lost without it.
 - `TRANSCRIBE_LOCAL_CMD` runs an executable without a shell. Its
   `{input}` is a mono 16 kHz FLAC and it must write to `{output}`.
   An optional `{language}` receives the language hint.
@@ -176,10 +179,9 @@ PDF extraction.
 │ *    paths      <path>  Audio/video/PDF files or folders [required]                              │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Options ────────────────────────────────────────────────────────────────────────────────────────╮
-│ --lang,--language   -l      <str>               Optional: one code (es) also lets Whisper follow │
-│                                                 Gemini unless it is ro; a comma list (es,ro)     │
-│                                                 tells Gemini the speakers mix them. Default:     │
-│                                                 none (Gemini is told es/ro/en or a mix)          │
+│ --lang,--language   -l      <str>               Optional: the language of the audio; a comma     │
+│                                                 list (es,ro) says the speakers mix them.         │
+│                                                 Default: none (Gemini is told es/ro/en or a mix) │
 │ --context           -c      <str>               Names/jargon to bias spelling (≤224 tok)         │
 │ --provider                  <str>               Comma list overriding TRANSCRIBE_PROVIDERS       │
 │                                                 (default gemini): gemini, cloudflare, groq,      │
@@ -209,11 +211,11 @@ PDF extraction.
 
  Output: $XDG_DATA_HOME/transcribe/{stem}__{sha256-12}.md (deterministic per source)
  Engine: Google Gemini only, one model from start to end of an audio (several keys supported,
- TRANSCRIBE_GEMINI_KEYS; models in order, TRANSCRIBE_GEMINI_MODELS; a model that cannot finish
- restarts the whole audio on the next); under 1 h in one request, longer in 30-min pieces on the
- same model; no language detection, the prompt says Spanish, Romanian, English or a mix. Whisper
- (cloudflare, then groq) follows only when --lang is one code that is not Romanian (--lang es);
- --provider or TRANSCRIBE_PROVIDERS overrides the chain.
+ TRANSCRIBE_GEMINI_KEYS; one built in, TRANSCRIBE_GEMINI_MODELS allows more, best first; a model
+ that cannot finish restarts the whole audio on the next); under 1 h in one request, longer in
+ 30-min pieces on the same model; no language detection, the prompt says Spanish, Romanian, English
+ or a mix. No other engine steps in on its own; --provider or TRANSCRIBE_PROVIDERS overrides the
+ chain.
  --text: print just the transcript on stdout.
  --model: model id of the one provider named by --provider (for gemini it replaces the model chain;
  the .md header names the model that wrote it).

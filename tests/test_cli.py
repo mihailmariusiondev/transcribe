@@ -3,24 +3,25 @@ import asyncio
 import base64
 import fcntl
 import hashlib
-from http.client import IncompleteRead
 import importlib
 import importlib.util
 import json
+import logging
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
+from http.client import IncompleteRead
 from types import SimpleNamespace
 
 import httpx2 as httpx  # openai's transport; imported before sockets are blocked
 import openai
 import pytest
-import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -317,6 +318,7 @@ def test_models_drift_from_actual_sdk_shape(cli, capsys, monkeypatch):
 
 def test_schema_replay_and_required_field_mutations():
     from copy import deepcopy
+
     from transcribe.response import violations
 
     samples = {
@@ -897,7 +899,7 @@ def test_gemini_failover_uses_every_key_of_the_best_model_before_stepping_down(g
     gem.gem_state["generate"] = lambda key, request, size: DAILY if key == KEY1 and gem.gem_state["model"] == "big" else gemini_reply()
     assert gem(str(gem.tone), "--json") == 0
     text = body(envelope(capsys))
-    assert "- **Model**: big" in text and [(k, m) for (k, _), m in zip(gem.gem_calls, gem.gem_models)] == [(KEY1, "big"), (KEY2, "big")]
+    assert "- **Model**: big" in text and [(k, m) for (k, _), m in zip(gem.gem_calls, gem.gem_models, strict=True)] == [(KEY1, "big"), (KEY2, "big")]
     assert set(gem_state_file(gem)) == {"GEMINI_API_KEY:big"}  # the daily limit of one key on one model cools nothing else
     gem.gem_state["generate"] = lambda key, request, size: DAILY if gem.gem_state["model"] == "big" else gemini_reply()
     gem.gem_models.clear()
@@ -1021,21 +1023,15 @@ def test_gemini_every_model_failing_names_each_and_exits_with_the_last_kind(gem,
     assert "big: Gemini answered HTTP 503" in message and "small: Gemini answered HTTP 503" in message
 
 
-def test_whisper_follows_gemini_only_for_one_explicit_language_that_is_not_romanian(gem, cf, capsys, monkeypatch):
+def test_by_default_one_model_hears_the_audio_and_no_other_engine_steps_in(gem, cf, capsys, monkeypatch):
     monkeypatch.delenv("TRANSCRIBE_PROVIDERS")
-    calls = cf.cf_calls
+    assert gem.mod._chain(None) == ("gemini",)
     gem.gem_state["generate"] = busy(503)
-    assert [gem.mod._chain(None, language) for language in (None, "", "ro", "ro-RO", "es,ro", "es,en")] == [("gemini",)] * 6
-    assert gem.mod._chain(None, "es") == gem.mod._chain(None, "en-GB") == ("gemini", "cloudflare", "groq")
-    for flags in ((), ("-l", "ro"), ("-l", "es,ro")):  # Gemini cannot answer and Whisper must not step in
-        assert gem(str(gem.tone), "--json", "--force", *flags) == 6
-        assert calls == []
+    for flags in ((), ("-l", "es"), ("-l", "ro")):
+        assert gem(str(gem.tone), "--json", "--force", *flags) == 6 and cf.cf_calls == []
         capsys.readouterr()
-    monkeypatch.setenv("TRANSCRIBE_LANG", "es")  # a configured default is not an explicit choice
-    assert gem(str(gem.tone), "--json", "--force") == 6 and calls == []
-    capsys.readouterr()
-    assert gem(str(gem.tone), "--json", "--force", "-l", "es") == 0 and len(calls) == 1  # an explicit single language: the whole audio restarts on Cloudflare
-    assert "- **Provider**: cloudflare" in body(envelope(capsys))
+    monkeypatch.delenv("TRANSCRIBE_GEMINI_MODELS")
+    assert list(gem.mod.gemini_models()) == ["gemini-4-hydrogen"]
 
 
 def test_a_longer_cooldown_keeps_its_reason(gem):
@@ -1061,7 +1057,7 @@ def test_a_short_note_whose_tries_all_hang_ends_well_inside_the_bots_900_s(gem, 
     note = gem.home / "note60.wav"
     sound(note, "sine=d=60")
     monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "gemini")
-    monkeypatch.delenv("TRANSCRIBE_GEMINI_MODELS")  # the three default models: one budget for all of them, not one each
+    monkeypatch.delenv("TRANSCRIBE_GEMINI_MODELS")  # the default model alone
     clock = {"now": 0.0}
 
     async def tick(seconds):  # the waits and the hung tries both spend time on this fake clock
@@ -1094,11 +1090,6 @@ def test_an_answer_that_stops_early_with_sound_after_it_is_a_model_failure_but_a
     assert "- **Provider**: gemini" in text and text.rstrip().endswith("adios")  # the same answer is right when the rest is silence
     gem.gem_state["generate"] = gemini_reply("[00:00] hola\n[01:20] adios")  # 120 s or less uncovered: accepted
     assert gem(str(loud), "--json", "--force") == 0 and "- **Provider**: gemini" in body(envelope(capsys))
-
-
-@pytest.mark.parametrize("language", ["ro", "ro-RO", "ron", "rum", "rom", "romanian", "Romanian", "rumano", "română", "roumain"])
-def test_every_name_of_romanian_keeps_whisper_out(cli, language):
-    assert cli.mod._whisper_language(language) is False
 
 
 def test_an_empty_model_list_is_a_usage_error_not_a_crash(gem, capsys, monkeypatch):
@@ -1686,3 +1677,72 @@ def test_the_selftests_leave_the_run_log_alone(cli, tmp_path, monkeypatch):
     checks = selftest.run_checks(live=True, fixture_check=None)  # local only: doctor, dry run, a PDF
     assert [c for c in checks if c["status"] == "fail"] == []
     assert not log.exists()
+
+
+def ears(cli, monkeypatch, text, said_on_stderr=""):
+    """A local engine that writes `text`."""
+    engine = cli.home / "ears.py"
+    engine.write_text(f"import sys, pathlib\npathlib.Path(sys.argv[2]).write_text({text!r})\nsys.stderr.write({said_on_stderr!r})\n")
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "local")
+    monkeypatch.setenv("TRANSCRIBE_LOCAL_CMD", f"{sys.executable} {engine} {{input}} {{output}}")
+
+
+def test_speech_the_local_engine_heard_without_words_is_marked_in_the_text(cli, capsys, monkeypatch):
+    ears(cli, monkeypatch, "hola que tal", "warning: 40 s of 90 s of speech have few or no words\n")
+    assert cli(str(cli.tone), "--text") == 0
+    assert capsys.readouterr().out.strip() == "hola que tal\n[falta texto: 40 s of 90 s of speech have few or no words]"
+
+
+def test_a_long_local_text_comes_in_paragraphs_with_every_word(cli, capsys, monkeypatch):
+    said = " ".join(f"Frase número {n} de una nota larga." for n in range(60))
+    ears(cli, monkeypatch, said)
+    assert cli(str(cli.tone), "--text") == 0
+    out = capsys.readouterr().out.strip()
+    assert "\n\n" in out and out.split() == said.split() and max(map(len, out.splitlines())) < 600
+
+
+@pytest.mark.parametrize("looped", ["y entonces le dije que ", "gracias "])
+def test_one_repeat_in_a_long_text_is_cut_and_every_other_word_stays(cli, capsys, monkeypatch, looped):
+    before, after = " ".join(f"antes{i}" for i in range(450)), " ".join(f"luego{i}" for i in range(450))
+    ears(cli, monkeypatch, f"{before} {looped * 30}{after}")
+    assert cli(str(cli.tone), "--text") == 0
+    said = capsys.readouterr().out.split()
+    assert said == f"{before} {looped}{after} [repetición quitada]".split()
+    ears(cli, monkeypatch, "y entonces le dije que " * 3 + "no")  # three times is something a real call says
+    assert cli(str(cli.tone), "--text", "--force") == 0 and "[repetición" not in capsys.readouterr().out
+
+
+def test_a_looping_answer_gives_way_to_the_next_engine(cli, capsys, monkeypatch):
+    ears(cli, monkeypatch, "bien " + "gracias " * 30)
+    monkeypatch.setenv("TRANSCRIBE_PROVIDERS", "local,groq")
+    assert cli(str(cli.tone), "--text") == 0 and capsys.readouterr().out.strip() == "hola mundo"
+
+
+def test_a_repeat_cut_across_timed_rows_leaves_three_columns():
+    from transcribe.cli import _unloop
+
+    rows = "0.000\t1.000\thola\n" + "".join(f"{i}.000\t{i + 1}.000\tgracias gracias gracias\n" for i in range(1, 11)) + "11.000\t12.000\tadios"
+    cut = _unloop(rows)
+    assert cut.count("gracias") == 1 and "adios" in cut and all(len(line.split("\t")) == 3 for line in cut.splitlines()), cut
+
+
+def test_the_header_gives_the_local_time(cli, capsys, monkeypatch):
+    monkeypatch.setenv("TZ", "Europe/Madrid")
+    time.tzset()
+    try:
+        ears(cli, monkeypatch, "hola")
+        assert cli(str(cli.tone), "--json") == 0
+        assert re.search(r"\*\*Fecha\*\*: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d CES?T\n", body(envelope(capsys)))
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_a_passing_selftest_logs_none_of_the_failures_it_provokes(caplog):
+    from transcribe import selftest
+
+    log = logging.getLogger("transcribe")
+    checks = selftest.run_checks(live=False, fixture_check=lambda root: log.error("provoked on purpose"))
+    assert [c["status"] for c in checks] == ["ok"] and not caplog.records
+    log.error("and heard again afterwards")
+    assert len(caplog.records) == 1

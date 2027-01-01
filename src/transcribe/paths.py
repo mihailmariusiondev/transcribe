@@ -42,4 +42,4 @@ def setting(name: str) -> str | None:
 
 
 # Optional dotenv file for GROQ_API_KEY; unset = environment only.
-SECRETS_FILE = Path(setting("TRANSCRIBE_ENV_FILE")).expanduser() if setting("TRANSCRIBE_ENV_FILE") else None
+SECRETS_FILE = Path(setting("TRANSCRIBE_ENV_FILE")).expanduser() if setting("TRANSCRIBE_ENV_FILE") else None  # ty: ignore[invalid-argument-type]

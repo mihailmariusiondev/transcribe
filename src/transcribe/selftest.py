@@ -1,11 +1,12 @@
 """Run the normal entry points on files created outside the user's output tree."""
 import json
+import logging
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import wave
+from pathlib import Path
 
 import pymupdf
 
@@ -24,7 +25,11 @@ def run_checks(*, live, fixture_check):
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         if not live:
-            check("selftest", "built-in PDF, preview and provider fixtures", lambda: fixture_check(root))
+            logging.disable(logging.CRITICAL)  # the fixtures fail on purpose: only the table speaks
+            try:
+                check("selftest", "built-in PDF, preview and provider fixtures", lambda: fixture_check(root))
+            finally:
+                logging.disable(logging.NOTSET)
             return checks
 
         env = {**os.environ, "XDG_CACHE_HOME": str(root / "cache"), "XDG_DATA_HOME": str(root / "data"), "XDG_STATE_HOME": str(root / "state")}
